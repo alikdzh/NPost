@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { Router } from 'express';
+import express, { Router } from 'express';
 import { z } from 'zod';
 import { getDb, withTransaction } from '../db/database';
 import { getFullUserProfile, getPublicUserSummary, hydratePostRow } from '../db/queries';
@@ -7,6 +7,7 @@ import { rateLimit, requireActiveAccount, requireAuth } from '../middleware/auth
 import {
   isAllowedProfileMediaUrl,
   parseAndValidateImageDataUrl,
+  parseAndValidateMediaBuffer,
 } from '../core/mediaValidation';
 import { realtimeHub } from '../ws';
 import type { CommentDTO } from '../../shared/types';
@@ -417,7 +418,7 @@ router.get('/profiles/:username', requireAuth, (req, res) => {
 
 const uploadProfileMediaSchema = z.object({
   kind: z.enum(['avatar', 'cover']),
-  dataUrl: z.string().min(20).max(3_200_000),
+  dataUrl: z.string().min(20).max(7_000_000),
 });
 
 router.post(
@@ -432,7 +433,7 @@ router.post(
       return;
     }
 
-    const validated = parseAndValidateImageDataUrl(parsed.data.dataUrl, 2 * 1024 * 1024);
+    const validated = parseAndValidateImageDataUrl(parsed.data.dataUrl, 5 * 1024 * 1024);
     if (!validated.ok) {
       res.status(400).json({ error: validated.error });
       return;
@@ -459,7 +460,71 @@ router.post(
   }
 );
 
-const ALLOWED_SERVED_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+router.post(
+  '/profiles/me/media-upload',
+  requireAuth,
+  requireActiveAccount,
+  rateLimit(25, 60_000),
+  express.raw({
+    type: [
+      'image/jpeg',
+      'image/jpg',
+      'image/png',
+      'image/webp',
+      'image/gif',
+      'video/mp4',
+      'video/webm',
+    ],
+    limit: '10mb',
+  }),
+  (req, res) => {
+    const kindParam = String(req.query.kind || '');
+    if (kindParam !== 'avatar' && kindParam !== 'cover') {
+      res.status(400).json({ error: 'Invalid media kind.' });
+      return;
+    }
+
+    if (!Buffer.isBuffer(req.body)) {
+      res.status(400).json({ error: 'Unsupported media file type.' });
+      return;
+    }
+
+    const contentType = String(req.headers['content-type'] || '');
+    const validated = parseAndValidateMediaBuffer(req.body, contentType, kindParam);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+
+    const db = getDb();
+    const mediaId = `med_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    db.prepare(
+      'INSERT INTO media_assets (id, user_id, kind, mime_type, data, byte_size) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run(
+      mediaId,
+      req.auth!.userId,
+      kindParam,
+      validated.mimeType,
+      validated.buffer,
+      validated.buffer.length
+    );
+
+    res.status(201).json({
+      id: mediaId,
+      url: `/api/v1/media/${mediaId}`,
+      mimeType: validated.mimeType,
+    });
+  }
+);
+
+const ALLOWED_SERVED_MIMES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'video/mp4',
+  'video/webm',
+]);
 
 router.get('/media/:id', (req, res) => {
   const id = String(req.params.id || '');
@@ -478,11 +543,34 @@ router.get('/media/:id', (req, res) => {
     return;
   }
 
+  const buf = Buffer.from(row.data);
+  const total = buf.length;
+
   res.setHeader('Content-Type', row.mime_type);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Content-Disposition', 'inline');
+  res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-  res.send(Buffer.from(row.data));
+
+  const rangeHeader = req.headers.range;
+  if (rangeHeader && /^bytes=\d*-\d*$/.test(rangeHeader)) {
+    const [startRaw, endRaw] = rangeHeader.replace('bytes=', '').split('-');
+    const start = startRaw ? Number(startRaw) : 0;
+    const end = endRaw ? Math.min(total - 1, Number(endRaw)) : total - 1;
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
+      res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+      return;
+    }
+    const chunk = buf.subarray(start, end + 1);
+    res.status(206);
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+    res.setHeader('Content-Length', String(chunk.length));
+    res.send(chunk);
+    return;
+  }
+
+  res.setHeader('Content-Length', String(total));
+  res.send(buf);
 });
 
 const editProfileSchema = z.object({
@@ -515,17 +603,38 @@ router.patch('/profiles/me', requireAuth, (req, res) => {
   const initials = parsed.data.displayName.slice(0, 1).toUpperCase();
 
   const current = db
-    .prepare('SELECT avatar_url, cover_url FROM users WHERE id = ?')
-    .get(userId) as { avatar_url: string | null; cover_url: string | null } | undefined;
+    .prepare('SELECT avatar_url, cover_url, cover_mime_type FROM users WHERE id = ?')
+    .get(userId) as
+    | { avatar_url: string | null; cover_url: string | null; cover_mime_type: string | null }
+    | undefined;
 
   const nextAvatarUrl =
     parsed.data.avatarUrl !== undefined ? parsed.data.avatarUrl : (current?.avatar_url ?? null);
   const nextCoverUrl =
     parsed.data.coverUrl !== undefined ? parsed.data.coverUrl : (current?.cover_url ?? null);
 
+  let nextCoverMimeType = current?.cover_mime_type ?? null;
+  if (parsed.data.coverUrl !== undefined) {
+    if (!nextCoverUrl) {
+      nextCoverMimeType = null;
+    } else if (nextCoverUrl.startsWith('/api/v1/media/')) {
+      const mediaId = nextCoverUrl.replace('/api/v1/media/', '');
+      const mediaRow = db
+        .prepare('SELECT mime_type FROM media_assets WHERE id = ? AND user_id = ?')
+        .get(mediaId, userId) as { mime_type: string } | undefined;
+      if (!mediaRow) {
+        res.status(400).json({ error: 'Selected cover media was not found.' });
+        return;
+      }
+      nextCoverMimeType = mediaRow.mime_type;
+    } else {
+      nextCoverMimeType = 'image/jpeg';
+    }
+  }
+
   db.prepare(
     `UPDATE users SET display_name = ?, avatar_initials = ?, bio = ?,
-                      avatar_url = ?, cover_url = ?,
+                      avatar_url = ?, cover_url = ?, cover_mime_type = ?,
                       category_label = COALESCE(?, category_label),
                       timezone = COALESCE(?, timezone)
      WHERE id = ?`
@@ -535,6 +644,7 @@ router.patch('/profiles/me', requireAuth, (req, res) => {
     parsed.data.bio,
     nextAvatarUrl,
     nextCoverUrl,
+    nextCoverMimeType,
     parsed.data.categoryLabel ?? null,
     parsed.data.timezone ?? null,
     userId

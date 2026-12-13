@@ -25,6 +25,7 @@ export function ProfileScreen({ username }: { username?: string }) {
   const [editBio, setEditBio] = useState('');
   const [editAvatarUrl, setEditAvatarUrl] = useState<string | null>(null);
   const [editCoverUrl, setEditCoverUrl] = useState<string | null>(null);
+  const [editCoverMimeType, setEditCoverMimeType] = useState<string | null>(null);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [uploadingCover, setUploadingCover] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -53,6 +54,7 @@ export function ProfileScreen({ username }: { username?: string }) {
           : null
       );
       setEditCoverUrl(res.profile.coverUrl ?? null);
+      setEditCoverMimeType(res.profile.coverMimeType ?? null);
     } finally {
       setLoading(false);
     }
@@ -74,6 +76,7 @@ export function ProfileScreen({ username }: { username?: string }) {
         : null
     );
     setEditCoverUrl(profile.coverUrl ?? null);
+    setEditCoverMimeType(profile.coverMimeType ?? null);
     setEditing(true);
   };
 
@@ -88,12 +91,25 @@ export function ProfileScreen({ username }: { username?: string }) {
     else setUploadingCover(true);
 
     try {
-      const url = await uploadProfileMedia(file, kind);
-      if (kind === 'avatar') setEditAvatarUrl(url);
-      else setEditCoverUrl(url);
-      showToast(kind === 'avatar' ? 'Profile photo ready to save' : 'Cover photo ready to save', 'info');
+      const uploaded = await uploadProfileMedia(file, kind);
+      if (kind === 'avatar') {
+        setEditAvatarUrl(uploaded.url);
+      } else {
+        setEditCoverUrl(uploaded.url);
+        setEditCoverMimeType(uploaded.mimeType);
+      }
+      showToast(
+        kind === 'avatar'
+          ? 'Profile photo ready to save'
+          : uploaded.mimeType.startsWith('video/')
+            ? 'Cover video ready to save'
+            : uploaded.mimeType === 'image/gif'
+              ? 'Animated GIF cover ready to save'
+              : 'Cover photo ready to save',
+        'info'
+      );
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to process image.', 'error');
+      showToast(err instanceof Error ? err.message : 'Failed to process media.', 'error');
     } finally {
       if (kind === 'avatar') setUploadingAvatar(false);
       else setUploadingCover(false);
@@ -145,30 +161,45 @@ export function ProfileScreen({ username }: { username?: string }) {
         <div className="p-6 text-sm text-[#A5A0B5]">Loading profile...</div>
       ) : (
         <div>
-          {/* Cover Banner */}
-          <div className={`h-32 sm:h-36 bg-gradient-to-br ${profile.coverGradient} relative`}>
+          {/* Cover Banner with Smooth Gradient Transitions & Camera Overlays */}
+          <div
+            className={`group h-36 sm:h-44 bg-gradient-to-br ${profile.coverGradient} relative transition-all duration-700 ease-out`}
+          >
             <div className="absolute inset-0 overflow-hidden">
               {profile.coverUrl ? (
-                <>
+                profile.coverMimeType?.startsWith('video/') ? (
+                  <video
+                    src={profile.coverUrl}
+                    aria-label={`${profile.displayName} cover video`}
+                    autoPlay
+                    loop
+                    muted
+                    playsInline
+                    className="w-full h-full object-cover transition-transform duration-700 ease-out group-hover:scale-[1.03]"
+                  />
+                ) : (
                   <img
                     src={profile.coverUrl}
                     alt={`${profile.displayName} cover`}
                     referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover"
+                    className="w-full h-full object-cover transition-transform duration-700 ease-out group-hover:scale-[1.03]"
                   />
-                  <div className="absolute inset-0 bg-gradient-to-t from-[#09080F]/75 via-transparent to-black/20" />
-                </>
+                )
               ) : profile.telegramPhotoUrl ? (
-                <>
-                  <img
-                    src={profile.telegramPhotoUrl}
-                    alt={`${profile.displayName} Telegram cover`}
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover opacity-55 scale-105"
-                  />
-                  <div className="absolute inset-0 bg-gradient-to-t from-[#09080F]/85 via-[#09080F]/30 to-[#09080F]/35" />
-                </>
-              ) : null}
+                <img
+                  src={profile.telegramPhotoUrl}
+                  alt={`${profile.displayName} Telegram cover`}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover opacity-50 scale-105 blur-[1px] transition-all duration-700 ease-out group-hover:opacity-65 group-hover:scale-110"
+                />
+              ) : (
+                <div className="w-full h-full bg-[radial-gradient(ellipse_at_top_right,rgba(177,74,255,0.28),transparent_60%)] transition-opacity duration-700 ease-out group-hover:opacity-100 opacity-75" />
+              )}
+
+              {/* Smooth multi-stop gradient scrims */}
+              <div className="absolute inset-0 bg-gradient-to-br from-[#8B35F5]/15 via-transparent to-[#B14AFF]/15 opacity-75 group-hover:opacity-100 transition-opacity duration-500 ease-out pointer-events-none" />
+              <div className="absolute inset-0 bg-gradient-to-t from-[#09080F] via-[#09080F]/40 to-black/25 transition-opacity duration-500 ease-out pointer-events-none" />
+              <div className="absolute bottom-0 inset-x-0 h-px bg-gradient-to-r from-transparent via-[#B14AFF]/35 to-transparent pointer-events-none" />
             </div>
 
             {isOwnProfile && (
@@ -176,27 +207,46 @@ export function ProfileScreen({ username }: { username?: string }) {
                 type="button"
                 onClick={openEditModal}
                 aria-label="Edit cover photo"
-                className="absolute bottom-3 right-3 z-10 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#09080F]/75 backdrop-blur-md border border-white/15 text-[11px] font-medium text-white hover:bg-[#211B32] min-h-[34px]"
+                className="absolute bottom-3.5 right-3.5 z-10 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#09080F]/75 backdrop-blur-md border border-white/15 text-[11px] font-semibold text-white shadow-lg shadow-black/40 hover:bg-[#8B35F5]/30 hover:border-[#B14AFF]/60 active:scale-95 transition-all duration-300 min-h-[36px]"
               >
-                <Camera className="w-3.5 h-3.5 text-[#B14AFF]" />
-                <span>Cover</span>
+                <Camera className="w-3.5 h-3.5 text-[#D4A6FF]" />
+                <span>Edit cover</span>
               </button>
             )}
 
             <div className="absolute -bottom-10 left-4 z-10">
-              <div className="relative">
-                <UserAvatar user={profile} size="xl" className="ring-4 ring-[#09080F]" />
-                {isOwnProfile && (
-                  <button
-                    type="button"
-                    onClick={openEditModal}
-                    aria-label="Edit profile photo"
-                    className="absolute -bottom-0.5 -right-0.5 w-7 h-7 rounded-xl bg-[#211B32] border border-white/20 text-white flex items-center justify-center hover:bg-[#8B35F5] transition-colors"
+              {isOwnProfile ? (
+                <button
+                  type="button"
+                  onClick={openEditModal}
+                  aria-label="Edit profile photo"
+                  className="relative block rounded-full group/avatar focus:outline-none focus-visible:ring-2 focus-visible:ring-[#B14AFF]"
+                >
+                  <UserAvatar
+                    user={profile}
+                    size="xl"
+                    className="ring-4 ring-[#09080F] shadow-xl shadow-black/60 transition-transform duration-300 ease-out group-hover/avatar:scale-[1.02]"
+                  />
+                  <span
+                    aria-hidden="true"
+                    className="absolute inset-0 rounded-full bg-black/50 backdrop-blur-[1px] opacity-0 group-hover/avatar:opacity-100 group-focus-visible/avatar:opacity-100 transition-opacity duration-300 flex items-center justify-center"
+                  >
+                    <Camera className="w-5 h-5 text-white drop-shadow" />
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    className="absolute -bottom-0.5 -right-0.5 w-7 h-7 rounded-full bg-[#181525] border border-white/25 text-white flex items-center justify-center shadow-lg transition-all duration-300 group-hover/avatar:bg-[#8B35F5] group-hover/avatar:border-[#B14AFF]"
                   >
                     <Camera className="w-3.5 h-3.5" />
-                  </button>
-                )}
-              </div>
+                  </span>
+                </button>
+              ) : (
+                <UserAvatar
+                  user={profile}
+                  size="xl"
+                  className="ring-4 ring-[#09080F] shadow-xl shadow-black/60"
+                />
+              )}
             </div>
           </div>
 
@@ -502,8 +552,8 @@ export function ProfileScreen({ username }: { username?: string }) {
                 <input
                   ref={coverInputRef}
                   type="file"
-                  accept="image/jpeg,image/png,image/webp,image/gif"
-                  aria-label="Upload cover photo"
+                  accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm"
+                  aria-label="Upload cover media"
                   onChange={(e) => handleMediaFileChange(e, 'cover')}
                   className="hidden"
                 />
@@ -516,15 +566,20 @@ export function ProfileScreen({ username }: { username?: string }) {
                   className="hidden"
                 />
 
-                {/* Cover Photo Preview & Controls */}
+                {/* Cover Media Preview & Controls */}
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-medium text-[#A5A0B5]">Cover photo</span>
+                    <span className="text-xs font-medium text-[#A5A0B5]">
+                      Cover <span className="text-[#706B80] font-normal">(Photo, GIF, MP4, WebM)</span>
+                    </span>
                     {editCoverUrl && (
                       <button
                         type="button"
-                        onClick={() => setEditCoverUrl(null)}
-                        className="inline-flex items-center gap-1 text-[11px] text-[#B14AFF] hover:text-white"
+                        onClick={() => {
+                          setEditCoverUrl(null);
+                          setEditCoverMimeType(null);
+                        }}
+                        className="inline-flex items-center gap-1 text-[11px] text-[#B14AFF] hover:text-white transition-colors"
                       >
                         <RotateCcw className="w-3 h-3" />
                         <span>{profile.telegramPhotoUrl ? 'Use Telegram photo' : 'Reset cover'}</span>
@@ -532,31 +587,43 @@ export function ProfileScreen({ username }: { username?: string }) {
                     )}
                   </div>
                   <div
-                    className={`relative h-24 rounded-2xl overflow-hidden border border-white/10 bg-gradient-to-br ${profile.coverGradient}`}
+                    className={`group/cov relative h-28 rounded-2xl overflow-hidden border border-white/10 bg-gradient-to-br ${profile.coverGradient}`}
                   >
                     {editCoverUrl ? (
-                      <img
-                        src={editCoverUrl}
-                        alt="Cover preview"
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover"
-                      />
+                      editCoverMimeType?.startsWith('video/') ? (
+                        <video
+                          src={editCoverUrl}
+                          aria-label="Cover video preview"
+                          autoPlay
+                          loop
+                          muted
+                          playsInline
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <img
+                          src={editCoverUrl}
+                          alt="Cover preview"
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
+                      )
                     ) : profile.telegramPhotoUrl ? (
                       <img
                         src={profile.telegramPhotoUrl}
                         alt="Default Telegram cover preview"
                         referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover opacity-55 scale-105"
+                        className="w-full h-full object-cover opacity-50 scale-105 blur-[1px]"
                       />
                     ) : null}
-                    <div className="absolute inset-0 bg-black/25 flex items-center justify-center">
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-black/25 to-black/20 flex items-center justify-center transition-colors duration-300 group-hover/cov:bg-black/45">
                       <button
                         type="button"
                         disabled={uploadingCover}
                         onClick={() => coverInputRef.current?.click()}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#09080F]/80 border border-white/20 text-xs font-semibold text-white hover:bg-[#211B32] min-h-[36px] disabled:opacity-60"
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#09080F]/80 backdrop-blur-md border border-white/20 text-xs font-semibold text-white hover:bg-[#8B35F5]/30 hover:border-[#B14AFF]/60 transition-all min-h-[38px] disabled:opacity-60"
                       >
-                        <Camera className="w-3.5 h-3.5 text-[#B14AFF]" />
+                        <Camera className="w-3.5 h-3.5 text-[#D4A6FF]" />
                         <span>{uploadingCover ? 'Uploading...' : 'Change cover'}</span>
                       </button>
                     </div>
@@ -571,7 +638,7 @@ export function ProfileScreen({ username }: { username?: string }) {
                       <button
                         type="button"
                         onClick={() => setEditAvatarUrl(null)}
-                        className="inline-flex items-center gap-1 text-[11px] text-[#B14AFF] hover:text-white"
+                        className="inline-flex items-center gap-1 text-[11px] text-[#B14AFF] hover:text-white transition-colors"
                       >
                         <RotateCcw className="w-3 h-3" />
                         <span>{profile.telegramPhotoUrl ? 'Use Telegram photo' : 'Reset photo'}</span>
@@ -579,15 +646,29 @@ export function ProfileScreen({ username }: { username?: string }) {
                     )}
                   </div>
                   <div className="flex items-center gap-3.5 p-3 rounded-2xl bg-[#181525] border border-white/[0.08]">
-                    <UserAvatar
-                      user={{
-                        displayName: editName || profile.displayName,
-                        avatarInitials: (editName || profile.displayName).slice(0, 1).toUpperCase(),
-                        avatarColor: profile.avatarColor,
-                        avatarUrl: previewEffectiveAvatar,
-                      }}
-                      size="lg"
-                    />
+                    <button
+                      type="button"
+                      disabled={uploadingAvatar}
+                      onClick={() => avatarInputRef.current?.click()}
+                      aria-label="Choose profile photo"
+                      className="relative rounded-full group/avpreview shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#B14AFF]"
+                    >
+                      <UserAvatar
+                        user={{
+                          displayName: editName || profile.displayName,
+                          avatarInitials: (editName || profile.displayName).slice(0, 1).toUpperCase(),
+                          avatarColor: profile.avatarColor,
+                          avatarUrl: previewEffectiveAvatar,
+                        }}
+                        size="lg"
+                      />
+                      <span
+                        aria-hidden="true"
+                        className="absolute inset-0 rounded-full bg-black/50 opacity-0 group-hover/avpreview:opacity-100 transition-opacity flex items-center justify-center"
+                      >
+                        <Camera className="w-4 h-4 text-white" />
+                      </span>
+                    </button>
                     <div className="flex-1 min-w-0 space-y-1.5">
                       <p className="text-xs text-[#A5A0B5] leading-snug">
                         {editAvatarUrl
@@ -600,9 +681,9 @@ export function ProfileScreen({ username }: { username?: string }) {
                         type="button"
                         disabled={uploadingAvatar}
                         onClick={() => avatarInputRef.current?.click()}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#211B32] border border-white/15 text-xs font-semibold text-white hover:border-[#B14AFF]/50 min-h-[36px] disabled:opacity-60"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#211B32] border border-white/15 text-xs font-semibold text-white hover:border-[#B14AFF]/50 transition-colors min-h-[36px] disabled:opacity-60"
                       >
-                        <Camera className="w-3.5 h-3.5 text-[#B14AFF]" />
+                        <Camera className="w-3.5 h-3.5 text-[#D4A6FF]" />
                         <span>{uploadingAvatar ? 'Uploading...' : 'Change photo'}</span>
                       </button>
                     </div>

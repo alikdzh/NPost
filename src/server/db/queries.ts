@@ -146,6 +146,7 @@ export function getFullUserProfile(targetUserId: string, viewerId: string): User
     avatarUrl: ((u.avatar_url as string | null) ?? (u.telegram_photo_url as string | null)) ?? null,
     telegramPhotoUrl: (u.telegram_photo_url as string | null) ?? null,
     coverUrl: (u.cover_url as string | null) ?? null,
+    coverMimeType: (u.cover_mime_type as string | null) ?? null,
     coverGradient: String(u.cover_gradient),
     role: u.role as RoleName,
     telegramVerified: Number(u.telegram_verified) === 1,

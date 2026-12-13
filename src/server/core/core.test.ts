@@ -13,6 +13,7 @@ import { calculatePremiumExpiry, evaluateGiftTransfer } from './economyRules';
 import {
   isAllowedProfileMediaUrl,
   parseAndValidateImageDataUrl,
+  parseAndValidateMediaBuffer,
   resolveTelegramLoginAvatarUpdate,
 } from './mediaValidation';
 
@@ -245,5 +246,24 @@ test('Profile media validation checks magic bytes, rejects SVG/XSS URLs, and pre
   });
   assert.equal(preserved.nextTelegramPhotoUrl, 'https://t.me/i/userpic/320/new.jpg');
   assert.equal(preserved.nextAvatarUrl, '/api/v1/media/med_custom123456');
+
+  // Video (MP4/WebM) and animated GIF cover validation
+  const mp4Buf = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]);
+  const mp4Cover = parseAndValidateMediaBuffer(mp4Buf, 'video/mp4', 'cover');
+  assert.equal(mp4Cover.ok, true);
+  const mp4Avatar = parseAndValidateMediaBuffer(mp4Buf, 'video/mp4', 'avatar');
+  assert.equal(mp4Avatar.ok, false);
+
+  const webmBuf = Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 0x42, 0xf7, 0x81]);
+  const webmCover = parseAndValidateMediaBuffer(webmBuf, 'video/webm', 'cover');
+  assert.equal(webmCover.ok, true);
+
+  const gifBuf = Buffer.from('GIF89a\x01\x00\x01\x00\x00\x00', 'ascii');
+  const gifCover = parseAndValidateMediaBuffer(gifBuf, 'image/gif', 'cover');
+  assert.equal(gifCover.ok, true);
+
+  // Reject spoofed MP4 bytes declared as image/png
+  const spoofedVideo = parseAndValidateMediaBuffer(mp4Buf, 'image/png', 'cover');
+  assert.equal(spoofedVideo.ok, false);
 });
 

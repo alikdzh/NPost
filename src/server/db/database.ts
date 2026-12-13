@@ -50,6 +50,7 @@ function initSchema(db: DatabaseSync): void {
       avatar_url TEXT,
       telegram_photo_url TEXT,
       cover_url TEXT,
+      cover_mime_type TEXT,
       cover_gradient TEXT NOT NULL DEFAULT 'from-[#2A154B] via-[#1B1230] to-[#09080F]',
       bio TEXT NOT NULL DEFAULT '',
       category_label TEXT NOT NULL DEFAULT 'Member',
@@ -416,6 +417,9 @@ function initSchema(db: DatabaseSync): void {
   }
   if (!userCols.includes('cover_url')) {
     db.exec('ALTER TABLE users ADD COLUMN cover_url TEXT;');
+  }
+  if (!userCols.includes('cover_mime_type')) {
+    db.exec('ALTER TABLE users ADD COLUMN cover_mime_type TEXT;');
   }
 }
 

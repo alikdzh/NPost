@@ -1,13 +1,19 @@
 export type AllowedImageMime = 'image/jpeg' | 'image/png' | 'image/webp' | 'image/gif';
+export type AllowedVideoMime = 'video/mp4' | 'video/webm';
+export type AllowedMediaMime = AllowedImageMime | AllowedVideoMime;
 
 export type ParsedImageResult =
   | { ok: true; mimeType: AllowedImageMime; buffer: Buffer }
   | { ok: false; error: string };
 
+export type ParsedMediaResult =
+  | { ok: true; mimeType: AllowedMediaMime; buffer: Buffer }
+  | { ok: false; error: string };
+
 const DATA_URL_RE = /^data:(image\/(?:jpeg|jpg|png|webp|gif));base64,([A-Za-z0-9+/=]+)$/i;
 const INTERNAL_MEDIA_RE = /^\/api\/v1\/media\/med_[A-Za-z0-9_-]{6,48}$/;
 
-function detectMagicMime(buf: Buffer): AllowedImageMime | null {
+export function detectMagicMediaMime(buf: Buffer): AllowedMediaMime | null {
   if (buf.length < 12) return null;
 
   // JPEG: FF D8 FF
@@ -43,7 +49,58 @@ function detectMagicMime(buf: Buffer): AllowedImageMime | null {
     return 'image/webp';
   }
 
+  // MP4: ISO Base Media File Format ([4..7] === 'ftyp')
+  if (buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+    return 'video/mp4';
+  }
+
+  // WebM: EBML header 1A 45 DF A3
+  if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+    return 'video/webm';
+  }
+
   return null;
+}
+
+/**
+ * Validates raw uploaded image or cover video buffers using strict MIME allowlisting
+ * and binary magic-byte verification. Videos (MP4/WebM) are permitted only for profile covers.
+ */
+export function parseAndValidateMediaBuffer(
+  buffer: Buffer,
+  declaredMimeRaw: string,
+  kind: 'avatar' | 'cover'
+): ParsedMediaResult {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+    return { ok: false, error: 'Uploaded media is empty.' };
+  }
+
+  const normalized = declaredMimeRaw.split(';')[0].trim().toLowerCase();
+  const declaredMime = normalized === 'image/jpg' ? 'image/jpeg' : normalized;
+
+  const detectedMime = detectMagicMediaMime(buffer);
+  if (!detectedMime || detectedMime !== declaredMime) {
+    return { ok: false, error: 'File signature does not match declared media type.' };
+  }
+
+  const isVideo = detectedMime === 'video/mp4' || detectedMime === 'video/webm';
+  if (kind === 'avatar' && isVideo) {
+    return { ok: false, error: 'Videos are supported for profile covers only.' };
+  }
+
+  const maxBytes =
+    isVideo
+      ? 10 * 1024 * 1024
+      : detectedMime === 'image/gif'
+        ? 5 * 1024 * 1024
+        : 2 * 1024 * 1024;
+
+  if (buffer.length > maxBytes) {
+    const mb = Math.round(maxBytes / (1024 * 1024));
+    return { ok: false, error: `Media exceeds maximum allowed size (${mb} MB).` };
+  }
+
+  return { ok: true, mimeType: detectedMime, buffer };
 }
 
 /**
@@ -52,7 +109,7 @@ function detectMagicMime(buf: Buffer): AllowedImageMime | null {
  */
 export function parseAndValidateImageDataUrl(
   dataUrl: string,
-  maxBytes: number = 2 * 1024 * 1024
+  maxBytes: number = 5 * 1024 * 1024
 ): ParsedImageResult {
   if (typeof dataUrl !== 'string') {
     return { ok: false, error: 'Image payload must be a string.' };
@@ -69,31 +126,26 @@ export function parseAndValidateImageDataUrl(
     declaredRaw === 'image/jpg' ? 'image/jpeg' : (declaredRaw as AllowedImageMime);
 
   const base64Body = match[2];
-  // Rough upper check before allocation
   const approxBytes = Math.floor((base64Body.length * 3) / 4);
   if (approxBytes > maxBytes + 64) {
-    return { ok: false, error: 'Image exceeds maximum allowed size (2 MB).' };
+    return { ok: false, error: 'Image exceeds maximum allowed size.' };
   }
 
   const buffer = Buffer.from(base64Body, 'base64');
   if (buffer.length === 0 || buffer.length > maxBytes) {
-    return { ok: false, error: 'Image size is empty or exceeds 2 MB limit.' };
+    return { ok: false, error: 'Image size is empty or exceeds limit.' };
   }
 
-  const detectedMime = detectMagicMime(buffer);
+  const detectedMime = detectMagicMediaMime(buffer);
   if (!detectedMime || detectedMime !== declaredMime) {
     return { ok: false, error: 'Image file signature does not match declared image type.' };
   }
 
-  return { ok: true, mimeType: detectedMime, buffer };
+  return { ok: true, mimeType: declaredMime, buffer };
 }
 
 /**
  * Validates profile avatar/cover URLs before storing them in the database.
- * Allows:
- * - null (reset to default)
- * - internal uploaded media paths (/api/v1/media/med_...)
- * - HTTPS Telegram CDN photo URLs (https://t.me/... or *.telegram.org / *.t.me)
  */
 export function isAllowedProfileMediaUrl(value: string | null | undefined): boolean {
   if (value === null || value === undefined) return true;

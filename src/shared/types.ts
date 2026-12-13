@@ -53,6 +53,7 @@ export interface UserProfileDTO extends PublicUserSummary {
   telegramConnected: boolean;
   telegramPhotoUrl?: string | null;
   coverUrl?: string | null;
+  coverMimeType?: string | null;
   coverGradient: string;
   followersCount: number;
   followingCount: number;

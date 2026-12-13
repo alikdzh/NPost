@@ -2,22 +2,18 @@ import { apiFetch } from './api';
 
 export type ProfileMediaKind = 'avatar' | 'cover';
 
-/**
- * Resizes and compresses a user-selected image file on the client so large mobile
- * camera photos upload quickly while preserving crisp detail.
- */
-export async function prepareProfileImageDataUrl(
+export interface UploadedProfileMedia {
+  url: string;
+  mimeType: string;
+}
+
+const ALLOWED_STATIC_IMAGES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
+const ALLOWED_COVER_VIDEOS = new Set(['video/mp4', 'video/webm']);
+
+async function compressStaticImageToBlob(
   file: File,
   kind: ProfileMediaKind
-): Promise<string> {
-  if (!file.type.startsWith('image/') || file.type === 'image/svg+xml') {
-    throw new Error('Please choose a JPG, PNG, WebP, or GIF image.');
-  }
-
-  if (file.size > 15 * 1024 * 1024) {
-    throw new Error('Image file is too large (max 15 MB).');
-  }
-
+): Promise<{ blob: Blob; mimeType: string }> {
   const objectUrl = URL.createObjectURL(file);
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -56,24 +52,75 @@ export async function prepareProfileImageDataUrl(
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
     }
 
-    let dataUrl = canvas.toDataURL('image/webp', 0.88);
-    if (!dataUrl.startsWith('data:image/webp')) {
-      dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+    const toBlob = (mime: string) =>
+      new Promise<Blob | null>((resolve) => canvas.toBlob((b) => resolve(b), mime, 0.88));
+
+    let blob = await toBlob('image/webp');
+    let mimeType = 'image/webp';
+    if (!blob || blob.type !== 'image/webp') {
+      blob = await toBlob('image/jpeg');
+      mimeType = 'image/jpeg';
     }
-    return dataUrl;
+    if (!blob) {
+      throw new Error('Failed to process image.');
+    }
+    return { blob, mimeType };
   } finally {
     URL.revokeObjectURL(objectUrl);
   }
 }
 
+/**
+ * Prepares and uploads profile avatars (JPG/PNG/WebP/GIF) or profile covers
+ * (JPG/PNG/WebP/animated GIF/MP4/WebM) directly to binary storage.
+ */
 export async function uploadProfileMedia(
   file: File,
   kind: ProfileMediaKind
-): Promise<string> {
-  const dataUrl = await prepareProfileImageDataUrl(file, kind);
-  const res = await apiFetch<{ url: string }>('/api/v1/profiles/me/media', {
+): Promise<UploadedProfileMedia> {
+  const mime = (file.type || '').toLowerCase();
+
+  if (ALLOWED_COVER_VIDEOS.has(mime)) {
+    if (kind !== 'cover') {
+      throw new Error('Videos can only be used for your profile cover.');
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      throw new Error('Cover video must be under 10 MB.');
+    }
+    return apiFetch<UploadedProfileMedia>(`/api/v1/profiles/me/media-upload?kind=${kind}`, {
+      method: 'POST',
+      headers: { 'Content-Type': mime },
+      body: file,
+    });
+  }
+
+  if (mime === 'image/gif') {
+    if (file.size > 5 * 1024 * 1024) {
+      throw new Error('GIF file must be under 5 MB.');
+    }
+    return apiFetch<UploadedProfileMedia>(`/api/v1/profiles/me/media-upload?kind=${kind}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'image/gif' },
+      body: file,
+    });
+  }
+
+  if (!ALLOWED_STATIC_IMAGES.has(mime)) {
+    throw new Error(
+      kind === 'cover'
+        ? 'Please choose JPG, PNG, WebP, GIF, MP4, or WebM.'
+        : 'Please choose a JPG, PNG, WebP, or GIF image.'
+    );
+  }
+
+  if (file.size > 15 * 1024 * 1024) {
+    throw new Error('Image file is too large (max 15 MB).');
+  }
+
+  const { blob, mimeType } = await compressStaticImageToBlob(file, kind);
+  return apiFetch<UploadedProfileMedia>(`/api/v1/profiles/me/media-upload?kind=${kind}`, {
     method: 'POST',
-    body: JSON.stringify({ kind, dataUrl }),
+    headers: { 'Content-Type': mimeType },
+    body: blob,
   });
-  return res.url;
 }
