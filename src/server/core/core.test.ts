@@ -1,0 +1,249 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { canAssignRole, hasPermission } from './rbac';
+import { signSessionToken, verifySessionToken, verifyTelegramInitData } from './telegramAuth';
+import {
+  evaluateGroupCheckIn,
+  evaluatePairCheckIn,
+  getLocalDayKey,
+  getPreviousDayKey,
+} from './streakRules';
+import { calculatePremiumExpiry, evaluateGiftTransfer } from './economyRules';
+import {
+  isAllowedProfileMediaUrl,
+  parseAndValidateImageDataUrl,
+  resolveTelegramLoginAvatarUpdate,
+} from './mediaValidation';
+
+function buildSignedInitData(
+  userObj: Record<string, unknown>,
+  botToken: string,
+  authDate: number
+): string {
+  const params = new URLSearchParams();
+  params.set('auth_date', String(authDate));
+  params.set('query_id', 'AAHdF6IQAAAAAN0XohDhrOrc');
+  params.set('user', JSON.stringify(userObj));
+
+  const pairs = Array.from(params.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}=${v}`)
+    .join('\n');
+
+  const secret = crypto.createHmac('sha256', 'WebAppData').update(botToken).digest();
+  const hash = crypto.createHmac('sha256', secret).update(pairs).digest('hex');
+  params.set('hash', hash);
+  return params.toString();
+}
+
+test('Telegram initData verification accepts valid HMAC-SHA256 payload and rejects tampered/expired', () => {
+  const botToken = '123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11';
+  const now = 1_760_000_000;
+  const validInitData = buildSignedInitData(
+    { id: 9001, first_name: 'Nadia', username: 'nadiaanindya', is_premium: true },
+    botToken,
+    now - 120
+  );
+
+  const ok = verifyTelegramInitData(validInitData, botToken, { nowSeconds: now });
+  assert.equal(ok.valid, true);
+  assert.equal(ok.user?.id, 9001);
+  assert.equal(ok.user?.username, 'nadiaanindya');
+
+  const tampered = validInitData.replace('nadiaanindya', 'evil_actor');
+  const badSig = verifyTelegramInitData(tampered, botToken, { nowSeconds: now });
+  assert.equal(badSig.valid, false);
+
+  const expired = buildSignedInitData(
+    { id: 9001, first_name: 'Nadia' },
+    botToken,
+    now - 100_000
+  );
+  const badExp = verifyTelegramInitData(expired, botToken, {
+    nowSeconds: now,
+    maxAgeSeconds: 86400,
+  });
+  assert.equal(badExp.valid, false);
+});
+
+test('Session token signing and verification respects expiry and tamper resistance', () => {
+  const secret = 'test-session-secret-32-bytes-minimum';
+  const token = signSessionToken({ sid: 's1', uid: 'u1', exp: 2_000_000 }, secret);
+  const parsed = verifySessionToken(token, secret, 1_500_000);
+  assert.deepEqual(parsed, { sid: 's1', uid: 'u1', exp: 2_000_000 });
+
+  assert.equal(verifySessionToken(token, secret, 2_500_000), null);
+  assert.equal(verifySessionToken(`${token}x`, secret, 1_500_000), null);
+});
+
+test('RBAC prevents privilege escalation and isolates DEVELOPER role control', () => {
+  assert.equal(hasPermission('SUPPORT', [], 'users.view'), true);
+  assert.equal(hasPermission('SUPPORT', [], 'wallet.adjust'), false);
+  assert.equal(hasPermission('MODERATOR', [], 'posts.moderate'), true);
+  assert.equal(hasPermission('ADMIN', [], 'roles.manage'), false);
+  assert.equal(hasPermission('DEVELOPER', [], 'system.configure'), true);
+
+  // ADMIN cannot grant DEVELOPER
+  const adminGrantDev = canAssignRole({
+    actorId: 'u_admin',
+    actorRole: 'ADMIN',
+    actorPermissions: ['roles.manage', 'users.manage'],
+    targetUserId: 'u_user',
+    targetCurrentRole: 'USER',
+    newRole: 'DEVELOPER',
+  });
+  assert.equal(adminGrantDev.allowed, false);
+
+  // ADMIN cannot revoke DEVELOPER
+  const adminRevokeDev = canAssignRole({
+    actorId: 'u_admin',
+    actorRole: 'ADMIN',
+    actorPermissions: ['roles.manage'],
+    targetUserId: 'u_dev',
+    targetCurrentRole: 'DEVELOPER',
+    newRole: 'USER',
+  });
+  assert.equal(adminRevokeDev.allowed, false);
+
+  // DEVELOPER can grant DEVELOPER with confirmation
+  const devGrantDev = canAssignRole({
+    actorId: 'u_dev',
+    actorRole: 'DEVELOPER',
+    actorPermissions: [],
+    targetUserId: 'u_admin',
+    targetCurrentRole: 'ADMIN',
+    newRole: 'DEVELOPER',
+    developerConfirmationCode: 'CONFIRM-DEV',
+    expectedDeveloperConfirmation: 'CONFIRM-DEV',
+  });
+  assert.equal(devGrantDev.allowed, true);
+});
+
+test('Streak engine enforces idempotency, timezone day boundaries, and milestone rewards', () => {
+  const utcDate = new Date('2026-12-12T20:30:00.000Z');
+  assert.equal(getLocalDayKey(utcDate, 'UTC'), '2026-12-12');
+  assert.equal(getLocalDayKey(utcDate, 'Asia/Jakarta'), '2026-12-13');
+  assert.equal(getPreviousDayKey('2026-12-13'), '2026-12-12');
+
+  // Couple streak: partner already checked in today -> second partner triggers day increment + milestone
+  const coupleAdvance = evaluatePairCheckIn({
+    currentDays: 89,
+    longestDays: 89,
+    lastCompletedDayKey: '2026-12-12',
+    todayDayKey: '2026-12-13',
+    userACheckedToday: false,
+    userBCheckedToday: true,
+    actorIsA: true,
+  });
+  assert.equal(coupleAdvance.alreadyCheckedIn, false);
+  assert.equal(coupleAdvance.streakAdvanced, true);
+  assert.equal(coupleAdvance.newCurrentDays, 90);
+  assert.equal(coupleAdvance.milestoneUnlocked, 90);
+  assert.equal(coupleAdvance.coinsAwarded, 270);
+
+  // Duplicate check-in by same user is idempotent (0 coins, no advance)
+  const duplicate = evaluatePairCheckIn({
+    currentDays: 90,
+    longestDays: 90,
+    lastCompletedDayKey: '2026-12-13',
+    todayDayKey: '2026-12-13',
+    userACheckedToday: true,
+    userBCheckedToday: true,
+    actorIsA: true,
+  });
+  assert.equal(duplicate.alreadyCheckedIn, true);
+  assert.equal(duplicate.coinsAwarded, 0);
+
+  // Group streak: 3rd member hits minimum threshold of 3
+  const groupRes = evaluateGroupCheckIn({
+    currentDays: 26,
+    lastCompletedDayKey: '2026-12-12',
+    todayDayKey: '2026-12-13',
+    checkedMembersTodayCount: 2,
+    minMembersPerDay: 3,
+    actorAlreadyCheckedToday: false,
+  });
+  assert.equal(groupRes.streakAdvanced, true);
+  assert.equal(groupRes.newCurrentDays, 27);
+  assert.equal(groupRes.newCheckedCount, 3);
+});
+
+test('Economy rules validate gift balances, shortfall reporting, and premium expiry', () => {
+  const insufficient = evaluateGiftTransfer({
+    senderId: 'u1',
+    recipientId: 'u2',
+    senderBalance: 120,
+    recipientBalance: 500,
+    giftPrice: 240,
+    giftEnabled: true,
+  });
+  assert.equal(insufficient.ok, false);
+  assert.equal(insufficient.shortfall, 120);
+
+  const okGift = evaluateGiftTransfer({
+    senderId: 'u1',
+    recipientId: 'u2',
+    senderBalance: 12840,
+    recipientBalance: 500,
+    giftPrice: 120,
+    giftEnabled: true,
+  });
+  assert.equal(okGift.ok, true);
+  assert.equal(okGift.newSenderBalance, 12720);
+  assert.equal(okGift.newRecipientBalance, 596);
+
+  const expiry = calculatePremiumExpiry(null, 'MONTHLY', new Date('2026-12-01T00:00:00.000Z'));
+  assert.equal(expiry, '2026-12-31T00:00:00.000Z');
+});
+
+test('Profile media validation checks magic bytes, rejects SVG/XSS URLs, and preserves custom avatars vs Telegram defaults', () => {
+  // Valid minimal PNG header + padding
+  const pngHeader = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+  ]);
+  const validPngDataUrl = `data:image/png;base64,${pngHeader.toString('base64')}`;
+  const parsed = parseAndValidateImageDataUrl(validPngDataUrl);
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.equal(parsed.mimeType, 'image/png');
+  }
+
+  // Reject spoofed MIME (PNG bytes declared as image/jpeg)
+  const spoofed = parseAndValidateImageDataUrl(
+    `data:image/jpeg;base64,${pngHeader.toString('base64')}`
+  );
+  assert.equal(spoofed.ok, false);
+
+  // Reject SVG XSS attempt
+  const svgAttempt = parseAndValidateImageDataUrl(
+    `data:image/svg+xml;base64,${Buffer.from('<svg onload="alert(1)"/>').toString('base64')}`
+  );
+  assert.equal(svgAttempt.ok, false);
+
+  // URL allowlist
+  assert.equal(isAllowedProfileMediaUrl(null), true);
+  assert.equal(isAllowedProfileMediaUrl('/api/v1/media/med_123456abcdef'), true);
+  assert.equal(isAllowedProfileMediaUrl('https://t.me/i/userpic/320/nadia.jpg'), true);
+  assert.equal(isAllowedProfileMediaUrl('javascript:alert(1)'), false);
+  assert.equal(isAllowedProfileMediaUrl('http://127.0.0.1:3000/secret'), false);
+
+  // Telegram login keeps default synced when no custom avatar set
+  const synced = resolveTelegramLoginAvatarUpdate({
+    existingAvatarUrl: 'https://t.me/i/userpic/320/old.jpg',
+    existingTelegramPhotoUrl: 'https://t.me/i/userpic/320/old.jpg',
+    incomingTelegramPhotoUrl: 'https://t.me/i/userpic/320/new.jpg',
+  });
+  assert.equal(synced.nextTelegramPhotoUrl, 'https://t.me/i/userpic/320/new.jpg');
+  assert.equal(synced.nextAvatarUrl, 'https://t.me/i/userpic/320/new.jpg');
+
+  // Telegram login preserves custom uploaded avatar while updating telegramPhotoUrl
+  const preserved = resolveTelegramLoginAvatarUpdate({
+    existingAvatarUrl: '/api/v1/media/med_custom123456',
+    existingTelegramPhotoUrl: 'https://t.me/i/userpic/320/old.jpg',
+    incomingTelegramPhotoUrl: 'https://t.me/i/userpic/320/new.jpg',
+  });
+  assert.equal(preserved.nextTelegramPhotoUrl, 'https://t.me/i/userpic/320/new.jpg');
+  assert.equal(preserved.nextAvatarUrl, '/api/v1/media/med_custom123456');
+});
+

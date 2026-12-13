@@ -1,0 +1,6 @@
+{
+  "name": "NPost",
+  "description": "Social community platform, daily streak tracker, digital economy, and integrated admin console for Telegram Mini Apps.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

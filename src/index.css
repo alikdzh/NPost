@@ -1,0 +1,79 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --npost-bg-primary: #09080F;
+    --npost-bg-secondary: #12101C;
+    --npost-bg-card: #181525;
+    --npost-bg-elevated: #211B32;
+    --npost-accent-primary: #8B35F5;
+    --npost-accent-secondary: #B14AFF;
+    --npost-text-primary: #FFFFFF;
+    --npost-text-secondary: #A5A0B5;
+    --npost-text-muted: #706B80;
+    --npost-border: rgba(255, 255, 255, 0.08);
+  }
+
+  html,
+  body {
+    background-color: #09080F;
+    color: #FFFFFF;
+    font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    letter-spacing: 0.005em;
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior-y: contain;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    text-wrap: balance;
+  }
+
+  .font-mono-num {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.npost-gradient {
+  background: linear-gradient(135deg, #8B35F5 0%, #B14AFF 100%);
+}
+
+.npost-gradient-subtle {
+  background: linear-gradient(135deg, rgba(139, 53, 245, 0.24) 0%, rgba(177, 74, 255, 0.12) 100%);
+}
+
+.npost-card {
+  background-color: #181525;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.npost-elevated {
+  background-color: #211B32;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.pb-safe {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+}
+
+/* Custom sleek dark scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #09080F;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(177, 74, 255, 0.4);
+}

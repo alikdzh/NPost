@@ -1,0 +1,434 @@
+import { useCallback, useEffect, useState } from 'react';
+import { apiFetch } from '../../lib/api';
+import { useNPostStore } from '../../stores/useNPostStore';
+import type { PermissionKey, RoleName } from '../../shared/types';
+import { AdminShell } from './AdminShell';
+
+export function AdminEconomyView({ mode = 'wallet' }: { mode?: 'gifts' | 'wallet' }) {
+  const { showToast, permissions, currentUser } = useNPostStore();
+  const [data, setData] = useState<{
+    gifts: { id: string; name: string; coin_price: number; category: string; enabled: number }[];
+    transactions: { id: string; username: string; type: string; amount: number; title: string; created_at: string }[];
+  } | null>(null);
+  const [adjustUserId, setAdjustUserId] = useState('u_nadia');
+  const [adjustDelta, setAdjustDelta] = useState(100);
+  const [adjustReason, setAdjustReason] = useState('');
+
+  const load = useCallback(async () => {
+    const res = await apiFetch<typeof data>('/api/v1/admin/economy');
+    setData(res);
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const canAdjustWallet =
+    currentUser?.role === 'DEVELOPER' || permissions.includes('wallet.adjust');
+
+  const handleAdjust = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await apiFetch('/api/v1/admin/wallet/adjust', {
+        method: 'POST',
+        body: JSON.stringify({
+          userId: adjustUserId,
+          delta: Number(adjustDelta),
+          reason: adjustReason,
+        }),
+      });
+      setAdjustReason('');
+      showToast('Wallet ledger updated atomically.', 'success');
+      await load();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Wallet adjustment denied.', 'error');
+    }
+  };
+
+  return (
+    <AdminShell title={mode === 'gifts' ? 'Gift Catalog & Economy' : 'Wallet & Ledger'}>
+      <div className="space-y-6">
+        {canAdjustWallet && (
+          <form onSubmit={handleAdjust} className="npost-card rounded-2xl p-4 space-y-3">
+            <h2 className="font-display text-sm font-semibold text-white">
+              Atomic Coin Adjustment (Developer / Financial Authority)
+            </h2>
+            <div className="grid sm:grid-cols-3 gap-3 text-xs">
+              <input
+                value={adjustUserId}
+                onChange={(e) => setAdjustUserId(e.target.value)}
+                placeholder="User ID (e.g. u_nadia)"
+                required
+                className="bg-[#12101C] border border-white/10 rounded-xl px-3 py-2.5 text-white"
+              />
+              <input
+                type="number"
+                value={adjustDelta}
+                onChange={(e) => setAdjustDelta(Number(e.target.value))}
+                required
+                className="bg-[#12101C] border border-white/10 rounded-xl px-3 py-2.5 text-white font-mono-num"
+              />
+              <input
+                value={adjustReason}
+                onChange={(e) => setAdjustReason(e.target.value)}
+                placeholder="Mandatory audit reason"
+                required
+                minLength={4}
+                className="bg-[#12101C] border border-white/10 rounded-xl px-3 py-2.5 text-white"
+              />
+            </div>
+            <button
+              type="submit"
+              className="px-4 py-2 rounded-xl npost-gradient text-xs font-semibold text-white"
+            >
+              Execute Ledger Adjustment
+            </button>
+          </form>
+        )}
+
+        {data && (
+          <div className="npost-card rounded-2xl overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-white/[0.08] text-[#706B80] uppercase">
+                <tr>
+                  <th className="px-4 py-3">User</th>
+                  <th className="px-4 py-3">Type</th>
+                  <th className="px-4 py-3">Description</th>
+                  <th className="px-4 py-3 text-right">Amount</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/[0.06]">
+                {data.transactions.map((tx) => (
+                  <tr key={tx.id}>
+                    <td className="px-4 py-3 text-white font-medium">@{tx.username}</td>
+                    <td className="px-4 py-3 text-[#A5A0B5]">{tx.type}</td>
+                    <td className="px-4 py-3 text-[#A5A0B5]">{tx.title}</td>
+                    <td
+                      className={`px-4 py-3 text-right font-mono-num font-semibold ${
+                        tx.amount > 0 ? 'text-emerald-400' : 'text-rose-300'
+                      }`}
+                    >
+                      {tx.amount > 0 ? `+${tx.amount}` : tx.amount}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </AdminShell>
+  );
+}
+
+export function AdminAnnouncementsView() {
+  const { showToast } = useNPostStore();
+  const [announcements, setAnnouncements] = useState<
+    { id: string; title: string; body: string; target_segment: string; delivered_count: number }[]
+  >([]);
+  const [title, setTitle] = useState('');
+  const [body, setBody] = useState('');
+  const [targetSegment, setTargetSegment] = useState<'ALL' | 'PREMIUM' | 'STAFF'>('ALL');
+  const [confirmBroadcast, setConfirmBroadcast] = useState(false);
+
+  const load = useCallback(async () => {
+    const res = await apiFetch<{ announcements: typeof announcements }>('/api/v1/admin/announcements');
+    setAnnouncements(res.announcements);
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const publish = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!confirmBroadcast) {
+      showToast('Please confirm mass broadcast safeguard first.', 'error');
+      return;
+    }
+    const res = await apiFetch<{ deliveredCount: number }>('/api/v1/admin/announcements', {
+      method: 'POST',
+      body: JSON.stringify({ title, body, targetSegment, confirmBroadcast: true }),
+    });
+    setTitle('');
+    setBody('');
+    setConfirmBroadcast(false);
+    showToast(`Announcement delivered to ${res.deliveredCount} accounts.`, 'success');
+    await load();
+  };
+
+  return (
+    <AdminShell title="Platform Announcements">
+      <div className="space-y-6">
+        <form onSubmit={publish} className="npost-card rounded-2xl p-5 space-y-3">
+          <h2 className="font-display text-sm font-semibold text-white">Publish Announcement</h2>
+          <input
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="Announcement title"
+            required
+            className="w-full bg-[#12101C] border border-white/10 rounded-xl px-3.5 py-2.5 text-sm text-white"
+          />
+          <textarea
+            value={body}
+            onChange={(e) => setBody(e.target.value)}
+            placeholder="Announcement message..."
+            required
+            rows={3}
+            className="w-full bg-[#12101C] border border-white/10 rounded-xl px-3.5 py-2.5 text-sm text-white"
+          />
+          <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+            <select
+              value={targetSegment}
+              onChange={(e) => setTargetSegment(e.target.value as 'ALL' | 'PREMIUM' | 'STAFF')}
+              className="bg-[#12101C] border border-white/10 rounded-xl px-3 py-2 text-white"
+            >
+              <option value="ALL">All Users</option>
+              <option value="PREMIUM">Premium Subscribers</option>
+              <option value="STAFF">NPost Staff Only</option>
+            </select>
+            <label className="flex items-center gap-2 text-[#A5A0B5]">
+              <input
+                type="checkbox"
+                checked={confirmBroadcast}
+                onChange={(e) => setConfirmBroadcast(e.target.checked)}
+                className="accent-[#8B35F5]"
+              />
+              <span>Confirm broadcast notification delivery</span>
+            </label>
+          </div>
+          <button
+            type="submit"
+            className="px-5 py-2.5 rounded-xl npost-gradient text-xs font-semibold text-white"
+          >
+            Publish Announcement
+          </button>
+        </form>
+
+        <div className="npost-card rounded-2xl divide-y divide-white/[0.06]">
+          {announcements.map((a) => (
+            <div key={a.id} className="p-4 flex items-center justify-between gap-3">
+              <div>
+                <p className="text-sm font-semibold text-white">{a.title}</p>
+                <p className="text-xs text-[#A5A0B5] mt-0.5">{a.body}</p>
+              </div>
+              <span className="text-xs font-mono-num text-[#B14AFF] shrink-0">
+                {a.target_segment} · {a.delivered_count} sent
+              </span>
+            </div>
+          ))}
+        </div>
+      </div>
+    </AdminShell>
+  );
+}
+
+export function AdminRolesView() {
+  const { showToast } = useNPostStore();
+  const [data, setData] = useState<{
+    allPermissions: PermissionKey[];
+    rolePermissions: Record<RoleName, PermissionKey[]>;
+  } | null>(null);
+  const [selectedRole, setSelectedRole] = useState<'SUPPORT' | 'MODERATOR' | 'ADMIN'>('MODERATOR');
+
+  const load = useCallback(async () => {
+    const res = await apiFetch<typeof data>('/api/v1/admin/roles');
+    setData(res);
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const togglePerm = async (perm: PermissionKey) => {
+    if (!data) return;
+    const current = data.rolePermissions[selectedRole] ?? [];
+    const next = current.includes(perm) ? current.filter((p) => p !== perm) : [...current, perm];
+    await apiFetch('/api/v1/admin/roles/permissions', {
+      method: 'PUT',
+      body: JSON.stringify({
+        role: selectedRole,
+        permissions: next,
+        reason: `Updated ${selectedRole} permissions in Developer Console`,
+      }),
+    });
+    showToast(`Permissions updated for ${selectedRole}`, 'success');
+    await load();
+  };
+
+  return (
+    <AdminShell title="RBAC Roles & Permissions">
+      {!data ? (
+        <p className="text-sm text-[#A5A0B5]">Loading RBAC matrix...</p>
+      ) : (
+        <div className="space-y-5">
+          <div className="flex items-center gap-2">
+            {(['SUPPORT', 'MODERATOR', 'ADMIN'] as const).map((r) => (
+              <button
+                key={r}
+                type="button"
+                onClick={() => setSelectedRole(r)}
+                className={`px-4 py-2 rounded-xl text-xs font-semibold ${
+                  selectedRole === r ? 'npost-gradient text-white' : 'bg-[#181525] text-[#A5A0B5]'
+                }`}
+              >
+                {r}
+              </button>
+            ))}
+          </div>
+
+          <div className="npost-card rounded-2xl p-4 grid sm:grid-cols-2 md:grid-cols-3 gap-2.5">
+            {data.allPermissions.map((perm) => {
+              const checked = (data.rolePermissions[selectedRole] ?? []).includes(perm);
+              return (
+                <label
+                  key={perm}
+                  className="flex items-center gap-2.5 p-2.5 rounded-xl bg-[#12101C] border border-white/[0.06] cursor-pointer text-xs"
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() => togglePerm(perm)}
+                    className="accent-[#8B35F5]"
+                  />
+                  <span className="font-mono-num text-white">{perm}</span>
+                </label>
+              );
+            })}
+          </div>
+          <p className="text-xs text-[#706B80]">
+            DEVELOPER privileges are immutable and can only be granted or revoked by another
+            verified DEVELOPER.
+          </p>
+        </div>
+      )}
+    </AdminShell>
+  );
+}
+
+export function AdminAuditLogsView() {
+  const [logs, setLogs] = useState<
+    {
+      id: string;
+      actorUsername: string;
+      actor_role: string;
+      action: string;
+      target_entity: string;
+      target_id: string;
+      reason: string;
+      created_at: string;
+    }[]
+  >([]);
+
+  useEffect(() => {
+    apiFetch<{ logs: typeof logs }>('/api/v1/admin/audit-logs').then((res) => setLogs(res.logs));
+  }, []);
+
+  return (
+    <AdminShell title="Immutable Audit Logs">
+      <div className="npost-card rounded-2xl overflow-x-auto">
+        <table className="w-full text-left text-xs">
+          <thead className="border-b border-white/[0.08] text-[#706B80] uppercase">
+            <tr>
+              <th className="px-4 py-3">Actor</th>
+              <th className="px-4 py-3">Action</th>
+              <th className="px-4 py-3">Target</th>
+              <th className="px-4 py-3">Reason</th>
+              <th className="px-4 py-3 text-right">Timestamp</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-white/[0.06]">
+            {logs.map((l) => (
+              <tr key={l.id}>
+                <td className="px-4 py-3 text-white font-medium">
+                  @{l.actorUsername} ({l.actor_role})
+                </td>
+                <td className="px-4 py-3 text-[#B14AFF] font-mono-num">{l.action}</td>
+                <td className="px-4 py-3 text-[#A5A0B5] font-mono-num">
+                  {l.target_entity}:{l.target_id}
+                </td>
+                <td className="px-4 py-3 text-[#A5A0B5]">{l.reason}</td>
+                <td className="px-4 py-3 text-right font-mono-num text-[#706B80]">
+                  {new Date(l.created_at).toLocaleString()}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </AdminShell>
+  );
+}
+
+export function AdminSystemSettingsView() {
+  const { showToast } = useNPostStore();
+  const [tgStatus, setTgStatus] = useState<{
+    botConfigured: boolean;
+    webhookSecretConfigured: boolean;
+    botUsername: string;
+    webhookUrl: string;
+  } | null>(null);
+  const [settings, setSettings] = useState<{ key: string; value: string }[]>([]);
+
+  useEffect(() => {
+    Promise.all([
+      apiFetch<typeof tgStatus>('/api/v1/telegram/status'),
+      apiFetch<{ settings: typeof settings }>('/api/v1/admin/settings'),
+    ]).then(([tg, st]) => {
+      setTgStatus(tg);
+      setSettings(st.settings);
+    });
+  }, []);
+
+  const saveSetting = async (key: string, value: string) => {
+    await apiFetch('/api/v1/admin/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ key, value }),
+    });
+    showToast(`Saved ${key}`, 'success');
+  };
+
+  return (
+    <AdminShell title="System & Telegram Configuration">
+      <div className="space-y-6">
+        {tgStatus && (
+          <div className="npost-card rounded-2xl p-5 space-y-3 text-xs">
+            <h2 className="font-display text-sm font-semibold text-white">
+              Telegram Bot & Webhook Integration
+            </h2>
+            <div className="grid sm:grid-cols-2 gap-3">
+              <div className="p-3 rounded-xl bg-[#12101C] border border-white/[0.06]">
+                <p className="text-[#706B80]">Bot Token Status</p>
+                <p className="font-semibold text-white mt-1">
+                  {tgStatus.botConfigured
+                    ? 'Configured via TELEGRAM_BOT_TOKEN'
+                    : 'Unset (configure TELEGRAM_BOT_TOKEN in Secrets)'}
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-[#12101C] border border-white/[0.06]">
+                <p className="text-[#706B80]">Webhook Endpoint</p>
+                <p className="font-mono-num text-white mt-1 truncate">
+                  {tgStatus.webhookUrl || '/api/v1/telegram/webhook'}
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
+
+        <div className="npost-card rounded-2xl p-5 space-y-3">
+          <h2 className="font-display text-sm font-semibold text-white">Platform Parameters</h2>
+          {settings.map((s) => (
+            <div key={s.key} className="flex items-center justify-between gap-3 text-xs">
+              <span className="font-mono-num text-[#A5A0B5]">{s.key}</span>
+              <input
+                defaultValue={s.value}
+                onBlur={(e) => saveSetting(s.key, e.target.value)}
+                className="bg-[#12101C] border border-white/10 rounded-lg px-3 py-1.5 text-white font-mono-num"
+              />
+            </div>
+          ))}
+        </div>
+      </div>
+    </AdminShell>
+  );
+}
