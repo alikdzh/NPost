@@ -39,6 +39,7 @@ export function createApiApp(): express.Express {
       service: 'npost-api',
       runtime: process.env.VERCEL ? 'vercel-serverless' : 'node-server',
       database: dbInfo.mode,
+      dbName: dbInfo.dbName,
       timestamp: new Date().toISOString(),
     });
   });

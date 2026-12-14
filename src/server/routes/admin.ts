@@ -1,7 +1,11 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
-import { getCollections } from '../db/database';
+import {
+  executeAdminDatabaseWipe,
+  getCollections,
+  getDatabaseStatsSnapshot,
+} from '../db/database';
 import { escapeMongoRegex } from '../db/config';
 import { canAssignRole, DEFAULT_ROLE_PERMISSIONS } from '../core/rbac';
 import {
@@ -1097,6 +1101,44 @@ router.put(
     });
 
     res.json({ ok: true });
+  })
+);
+
+router.get(
+  '/database/stats',
+  requirePermission('system.configure'),
+  asyncHandler(async (_req, res) => {
+    const stats = await getDatabaseStatsSnapshot();
+    res.json(stats);
+  })
+);
+
+const databaseWipeSchema = z.object({
+  confirmation: z.literal('WIPE-ALL-DATA'),
+  scope: z.enum(['active', 'all_cluster_dbs']).default('all_cluster_dbs'),
+  resetCatalogs: z.boolean().default(false),
+});
+
+router.post(
+  '/database/wipe',
+  requirePermission('system.configure'),
+  asyncHandler(async (req, res) => {
+    const parsed = databaseWipeSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Type WIPE-ALL-DATA to confirm database wipe.' });
+      return;
+    }
+
+    const result = await executeAdminDatabaseWipe({
+      scope: parsed.data.scope,
+      resetCatalogs: parsed.data.resetCatalogs,
+    });
+
+    res.json({
+      ok: true,
+      wipedDatabases: result.wipedDatabases,
+      stats: result.stats,
+    });
   })
 );
 

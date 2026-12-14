@@ -455,6 +455,17 @@ export function AdminAuditLogsView() {
   );
 }
 
+interface DatabaseStatsResponse {
+  mode: 'mongodb' | 'sqlite-fallback';
+  activeDbName: string;
+  databases: {
+    name: string;
+    isActive: boolean;
+    totalUserRecords: number;
+    collections: Record<string, number>;
+  }[];
+}
+
 export function AdminSystemSettingsView() {
   const { showToast } = useNPostStore();
   const [tgStatus, setTgStatus] = useState<{
@@ -464,16 +475,25 @@ export function AdminSystemSettingsView() {
     webhookUrl: string;
   } | null>(null);
   const [settings, setSettings] = useState<{ key: string; value: string }[]>([]);
+  const [dbStats, setDbStats] = useState<DatabaseStatsResponse | null>(null);
+  const [wipeScope, setWipeScope] = useState<'all_cluster_dbs' | 'active'>('all_cluster_dbs');
+  const [wipeConfirm, setWipeConfirm] = useState('');
+  const [wiping, setWiping] = useState(false);
 
-  useEffect(() => {
-    Promise.all([
+  const loadAll = useCallback(async () => {
+    const [tg, st, stats] = await Promise.all([
       apiFetch<typeof tgStatus>('/api/v1/telegram/status'),
       apiFetch<{ settings: typeof settings }>('/api/v1/admin/settings'),
-    ]).then(([tg, st]) => {
-      setTgStatus(tg);
-      setSettings(st.settings);
-    });
+      apiFetch<DatabaseStatsResponse>('/api/v1/admin/database/stats').catch(() => null),
+    ]);
+    setTgStatus(tg);
+    setSettings(st.settings);
+    if (stats) setDbStats(stats);
   }, []);
+
+  useEffect(() => {
+    loadAll();
+  }, [loadAll]);
 
   const saveSetting = async (key: string, value: string) => {
     await apiFetch('/api/v1/admin/settings', {
@@ -481,6 +501,36 @@ export function AdminSystemSettingsView() {
       body: JSON.stringify({ key, value }),
     });
     showToast(`Saved ${key}`, 'success');
+  };
+
+  const handleWipeDatabase = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (wipeConfirm.trim() !== 'WIPE-ALL-DATA' || wiping) return;
+    setWiping(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        wipedDatabases: string[];
+        stats: DatabaseStatsResponse;
+      }>('/api/v1/admin/database/wipe', {
+        method: 'POST',
+        body: JSON.stringify({
+          confirmation: 'WIPE-ALL-DATA',
+          scope: wipeScope,
+          resetCatalogs: false,
+        }),
+      });
+      setDbStats(res.stats);
+      setWipeConfirm('');
+      showToast(
+        `Wiped all user & demo records in: ${res.wipedDatabases.join(', ')}`,
+        'success'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Database wipe failed.', 'error');
+    } finally {
+      setWiping(false);
+    }
   };
 
   return (
@@ -510,18 +560,121 @@ export function AdminSystemSettingsView() {
           </div>
         )}
 
+        {dbStats && (
+          <div className="npost-card rounded-2xl p-5 space-y-4 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-display text-sm font-semibold text-white">
+                  Database & Storage Diagnostics
+                </h2>
+                <p className="text-[#706B80] mt-0.5">
+                  Engine: <span className="text-white font-mono-num">{dbStats.mode}</span> · Active
+                  DB: <span className="text-[#B14AFF] font-mono-num">{dbStats.activeDbName}</span>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={loadAll}
+                className="px-3 py-1.5 rounded-lg bg-[#181525] border border-white/10 text-[#A5A0B5] hover:text-white"
+              >
+                Refresh Stats
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              {dbStats.databases.map((dbItem) => (
+                <div
+                  key={dbItem.name}
+                  className="p-3.5 rounded-xl bg-[#12101C] border border-white/[0.08] space-y-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono-num font-semibold text-white">{dbItem.name}</span>
+                      {dbItem.isActive && (
+                        <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 border border-emerald-400/30 text-[10px] font-semibold">
+                          ACTIVE DB
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-[#A5A0B5] font-mono-num">
+                      User/Content records: {dbItem.totalUserRecords.toLocaleString()}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                    {['users', 'posts', 'friend_streaks', 'wallets'].map((key) => (
+                      <div
+                        key={key}
+                        className="px-2.5 py-1.5 rounded-lg bg-[#181525] border border-white/[0.05] flex items-center justify-between"
+                      >
+                        <span className="text-[#706B80] font-mono-num">{key}</span>
+                        <span className="text-white font-mono-num font-semibold">
+                          {(dbItem.collections[key] ?? 0).toLocaleString()}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <form
+              onSubmit={handleWipeDatabase}
+              className="pt-3 border-t border-white/[0.08] space-y-3"
+            >
+              <div>
+                <h3 className="font-display text-xs font-semibold text-rose-300">
+                  Wipe All User & Demo Data
+                </h3>
+                <p className="text-[#706B80] mt-0.5">
+                  Clears all users, posts, streaks, wallets, transactions, and logs while keeping
+                  system roles and gift/achievement definitions.
+                </p>
+              </div>
+              <div className="grid sm:grid-cols-3 gap-3">
+                <NPostSelect
+                  ariaLabel="Database wipe scope"
+                  value={wipeScope}
+                  onChange={(val) => setWipeScope(val as 'all_cluster_dbs' | 'active')}
+                  align="left"
+                  className="w-full"
+                  buttonClassName="w-full"
+                  options={[
+                    { value: 'all_cluster_dbs', label: 'All NPost DBs on cluster' },
+                    { value: 'active', label: `Active DB only (${dbStats.activeDbName})` },
+                  ]}
+                />
+                <input
+                  value={wipeConfirm}
+                  onChange={(e) => setWipeConfirm(e.target.value)}
+                  placeholder="Type WIPE-ALL-DATA to confirm"
+                  className="bg-[#12101C] border border-rose-500/30 rounded-xl px-3 py-2 text-white font-mono-num placeholder:text-[#706B80]"
+                />
+                <button
+                  type="submit"
+                  disabled={wipeConfirm.trim() !== 'WIPE-ALL-DATA' || wiping}
+                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-40 text-white font-semibold transition-colors"
+                >
+                  {wiping ? 'Wiping Database...' : 'Wipe Database Now'}
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+
         <div className="npost-card rounded-2xl p-5 space-y-3">
           <h2 className="font-display text-sm font-semibold text-white">Platform Parameters</h2>
-          {settings.map((s) => (
-            <div key={s.key} className="flex items-center justify-between gap-3 text-xs">
-              <span className="font-mono-num text-[#A5A0B5]">{s.key}</span>
-              <input
-                defaultValue={s.value}
-                onBlur={(e) => saveSetting(s.key, e.target.value)}
-                className="bg-[#12101C] border border-white/10 rounded-lg px-3 py-1.5 text-white font-mono-num"
-              />
-            </div>
-          ))}
+          {settings
+            .filter((s) => s.key !== 'demo_wipe_completed_v2')
+            .map((s) => (
+              <div key={s.key} className="flex items-center justify-between gap-3 text-xs">
+                <span className="font-mono-num text-[#A5A0B5]">{s.key}</span>
+                <input
+                  defaultValue={s.value}
+                  onBlur={(e) => saveSetting(s.key, e.target.value)}
+                  className="bg-[#12101C] border border-white/10 rounded-lg px-3 py-1.5 text-white font-mono-num"
+                />
+              </div>
+            ))}
         </div>
       </div>
     </AdminShell>

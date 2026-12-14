@@ -365,7 +365,93 @@ export async function seedIfEmpty(c: NPostCollections): Promise<void> {
   }
 }
 
-export async function purgeAllUserAndDemoData(c: NPostCollections): Promise<void> {
+export const USER_CONTENT_COLLECTIONS = [
+  'users',
+  'user_custom_permissions',
+  'sessions',
+  'user_settings',
+  'follows',
+  'user_blocks',
+  'user_mutes',
+  'posts',
+  'comments',
+  'post_likes',
+  'comment_likes',
+  'post_reposts',
+  'saved_posts',
+  'reports',
+  'friend_streaks',
+  'couple_streaks',
+  'group_streaks',
+  'group_members',
+  'streak_checkins',
+  'streak_invitations',
+  'user_achievements',
+  'wallets',
+  'wallet_transactions',
+  'gift_transactions',
+  'coin_purchases',
+  'premium_subscriptions',
+  'notifications',
+  'announcements',
+  'telegram_webhook_events',
+  'admin_audit_logs',
+  'media_assets',
+] as const;
+
+export const SYSTEM_CATALOG_COLLECTIONS = [
+  'role_permissions',
+  'gifts',
+  'achievements',
+  'platform_settings',
+] as const;
+
+const LEGACY_DEMO_USER_IDS = new Set([
+  'u_nadia',
+  'u_alice',
+  'u_elena',
+  'u_kevin',
+  'u_marcus',
+  'u_sarah',
+  'u_diana',
+  'u_rachel',
+  'u_alex',
+  'u_dev',
+  'u_admin',
+  'u_mod',
+  'u_support',
+]);
+
+const LEGACY_DEMO_USERNAMES = new Set([
+  'nadiaanindya',
+  'alice',
+  'alice_chen',
+  'elena',
+  'elena_r',
+  'kevin',
+  'kevin_w',
+  'marcus',
+  'sarah',
+  'diana',
+  'rachel',
+  'alex',
+  'dev_npost',
+  'admin_npost',
+  'mod_npost',
+  'support_npost',
+]);
+
+export function isLegacyDemoUser(user: Partial<UserDoc> | null | undefined): boolean {
+  if (!user) return true;
+  const id = String(user._id || '').trim();
+  const username = String(user.username || '').trim().toLowerCase();
+  if (user.telegramConnected !== true) return true;
+  if (LEGACY_DEMO_USER_IDS.has(id) || /^u_(demo|test|seed)/i.test(id)) return true;
+  if (LEGACY_DEMO_USERNAMES.has(username)) return true;
+  return false;
+}
+
+async function clearUserContentCollections(c: NPostCollections, rawDb?: Db): Promise<void> {
   await Promise.all([
     c.users.deleteMany({}),
     c.user_custom_permissions.deleteMany({}),
@@ -398,12 +484,175 @@ export async function purgeAllUserAndDemoData(c: NPostCollections): Promise<void
     c.telegram_webhook_events.deleteMany({}),
     c.admin_audit_logs.deleteMany({}),
     c.media_assets.deleteMany({}),
+  ]);
+
+  if (rawDb) {
+    const catalogSet = new Set<string>(SYSTEM_CATALOG_COLLECTIONS);
+    const existingCols = await rawDb.listCollections({}, { nameOnly: true }).toArray();
+    for (const colInfo of existingCols) {
+      if (colInfo.name.startsWith('system.') || catalogSet.has(colInfo.name)) continue;
+      await rawDb.collection(colInfo.name).deleteMany({});
+    }
+  }
+}
+
+export async function purgeAllUserAndDemoData(c: NPostCollections): Promise<void> {
+  await clearUserContentCollections(c);
+  await Promise.all([
     c.platform_settings.deleteMany({}),
     c.role_permissions.deleteMany({}),
     c.gifts.deleteMany({}),
     c.achievements.deleteMany({}),
   ]);
   await seedIfEmpty(c);
+}
+
+async function isNPostDatabase(db: Db): Promise<boolean> {
+  const cols = await db.listCollections({}, { nameOnly: true }).toArray();
+  const names = new Set(cols.map((col) => col.name));
+  return (
+    names.has('friend_streaks') ||
+    names.has('couple_streaks') ||
+    names.has('streak_checkins') ||
+    names.has('role_permissions') ||
+    (names.has('users') && names.has('posts'))
+  );
+}
+
+async function clearMongoDatabaseUserRecords(
+  db: Db,
+  options: { includeCatalogs?: boolean } = {}
+): Promise<void> {
+  const cols = await db.listCollections({}, { nameOnly: true }).toArray();
+  const catalogSet = new Set<string>(SYSTEM_CATALOG_COLLECTIONS);
+  for (const colInfo of cols) {
+    if (colInfo.name.startsWith('system.')) continue;
+    if (!options.includeCatalogs && catalogSet.has(colInfo.name)) continue;
+    await db.collection(colInfo.name).deleteMany({});
+  }
+}
+
+async function deleteTargetedUsersAndData(
+  c: NPostCollections,
+  targetUserIds: string[]
+): Promise<void> {
+  if (targetUserIds.length === 0) return;
+  const demoPosts = await c.posts.find({ authorId: { $in: targetUserIds } }).toArray();
+  const demoPostIds = demoPosts.map((p) => p._id);
+
+  await Promise.all([
+    c.users.deleteMany({ _id: { $in: targetUserIds } }),
+    c.user_custom_permissions.deleteMany({ userId: { $in: targetUserIds } }),
+    c.sessions.deleteMany({ userId: { $in: targetUserIds } }),
+    c.user_settings.deleteMany({ userId: { $in: targetUserIds } }),
+    c.follows.deleteMany({ $or: [{ followerId: { $in: targetUserIds } }, { followingId: { $in: targetUserIds } }] }),
+    c.user_blocks.deleteMany({ $or: [{ blockerId: { $in: targetUserIds } }, { blockedId: { $in: targetUserIds } }] }),
+    c.user_mutes.deleteMany({ $or: [{ muterId: { $in: targetUserIds } }, { mutedId: { $in: targetUserIds } }] }),
+    c.posts.deleteMany({ authorId: { $in: targetUserIds } }),
+    c.comments.deleteMany({
+      $or: [
+        { authorId: { $in: targetUserIds } },
+        ...(demoPostIds.length > 0 ? [{ postId: { $in: demoPostIds } }] : []),
+      ],
+    }),
+    c.post_likes.deleteMany({
+      $or: [
+        { userId: { $in: targetUserIds } },
+        ...(demoPostIds.length > 0 ? [{ postId: { $in: demoPostIds } }] : []),
+      ],
+    }),
+    c.comment_likes.deleteMany({ userId: { $in: targetUserIds } }),
+    c.post_reposts.deleteMany({
+      $or: [
+        { userId: { $in: targetUserIds } },
+        ...(demoPostIds.length > 0 ? [{ postId: { $in: demoPostIds } }] : []),
+      ],
+    }),
+    c.saved_posts.deleteMany({
+      $or: [
+        { userId: { $in: targetUserIds } },
+        ...(demoPostIds.length > 0 ? [{ postId: { $in: demoPostIds } }] : []),
+      ],
+    }),
+    c.reports.deleteMany({ reporterId: { $in: targetUserIds } }),
+    c.friend_streaks.deleteMany({ $or: [{ userAId: { $in: targetUserIds } }, { userBId: { $in: targetUserIds } }] }),
+    c.couple_streaks.deleteMany({ $or: [{ userAId: { $in: targetUserIds } }, { userBId: { $in: targetUserIds } }] }),
+    c.group_streaks.deleteMany({ ownerId: { $in: targetUserIds } }),
+    c.group_members.deleteMany({ userId: { $in: targetUserIds } }),
+    c.streak_checkins.deleteMany({ userId: { $in: targetUserIds } }),
+    c.streak_invitations.deleteMany({ $or: [{ senderId: { $in: targetUserIds } }, { recipientId: { $in: targetUserIds } }] }),
+    c.user_achievements.deleteMany({ userId: { $in: targetUserIds } }),
+    c.wallets.deleteMany({ userId: { $in: targetUserIds } }),
+    c.wallet_transactions.deleteMany({ userId: { $in: targetUserIds } }),
+    c.gift_transactions.deleteMany({ $or: [{ senderId: { $in: targetUserIds } }, { recipientId: { $in: targetUserIds } }] }),
+    c.coin_purchases.deleteMany({ userId: { $in: targetUserIds } }),
+    c.premium_subscriptions.deleteMany({ userId: { $in: targetUserIds } }),
+    c.notifications.deleteMany({ $or: [{ userId: { $in: targetUserIds } }, { actorId: { $in: targetUserIds } }] }),
+    c.announcements.deleteMany({ createdBy: { $in: targetUserIds } }),
+    c.media_assets.deleteMany({ userId: { $in: targetUserIds } }),
+  ]);
+}
+
+export async function runOneTimeDemoWipeIfNeeded(
+  c: NPostCollections,
+  options: { rawDb?: Db; client?: MongoClient; activeDbName?: string } = {}
+): Promise<void> {
+  const markerId = 'demo_wipe_completed_v2';
+  const marker = await c.platform_settings.findOne({ _id: markerId });
+  if (marker?.value === 'true') {
+    return;
+  }
+
+  const existingUsers = await c.users.find().toArray();
+  const demoUsers = existingUsers.filter(isLegacyDemoUser);
+  if (existingUsers.length === 0 || demoUsers.length === existingUsers.length) {
+    await clearUserContentCollections(c, options.rawDb);
+  } else if (demoUsers.length > 0) {
+    await deleteTargetedUsersAndData(
+      c,
+      demoUsers.map((u) => u._id)
+    );
+  }
+
+  if (options.client && options.activeDbName) {
+    try {
+      const listRes = await options.client.db('admin').admin().listDatabases({ nameOnly: true });
+      for (const dbEntry of listRes.databases) {
+        if (['admin', 'local', 'config', options.activeDbName].includes(dbEntry.name)) continue;
+        const siblingDb = options.client.db(dbEntry.name);
+        if (!(await isNPostDatabase(siblingDb))) continue;
+        const siblingUsers = await siblingDb
+          .collection<UserDoc>('users')
+          .find()
+          .toArray()
+          .catch(() => [] as UserDoc[]);
+        const siblingDemoUsers = siblingUsers.filter(isLegacyDemoUser);
+        if (siblingUsers.length === 0 || siblingDemoUsers.length === siblingUsers.length) {
+          await clearMongoDatabaseUserRecords(siblingDb, { includeCatalogs: true });
+        } else if (siblingDemoUsers.length > 0) {
+          await deleteTargetedUsersAndData(
+            wrapMongoDb(siblingDb),
+            siblingDemoUsers.map((u) => u._id)
+          );
+        }
+      }
+    } catch {
+      // Cluster user lacks listDatabases privilege; active database wipe still completed
+    }
+  }
+
+  await c.platform_settings.updateOne(
+    { _id: markerId },
+    {
+      $set: {
+        key: markerId,
+        value: 'true',
+        updatedBy: 'system',
+        updatedAt: new Date().toISOString(),
+      },
+    },
+    { upsert: true }
+  );
 }
 
 async function resolveExistingCaseDbName(client: MongoClient, targetName: string): Promise<string> {
@@ -440,6 +689,11 @@ async function initializeDatabase(): Promise<NPostCollections> {
         // Ignore duplicate key races when multiple serverless instances initialize simultaneously
         if (!isDuplicateKeyError(err)) throw err;
       }
+      await runOneTimeDemoWipeIfNeeded(cols, {
+        rawDb: db,
+        client,
+        activeDbName: dbName,
+      });
       return cols;
     };
 
@@ -463,6 +717,7 @@ async function initializeDatabase(): Promise<NPostCollections> {
     } catch (err) {
       if (!isDuplicateKeyError(err)) throw err;
     }
+    await runOneTimeDemoWipeIfNeeded(collections);
   }
 
   cachedCollections = collections;
@@ -490,6 +745,206 @@ export function getDatabaseRuntimeInfo(): {
     mode: cfg.mode,
     dbName: cfg.dbName,
   };
+}
+
+export interface DatabaseInspectionEntry {
+  name: string;
+  isActive: boolean;
+  totalUserRecords: number;
+  collections: Record<string, number>;
+}
+
+export interface DatabaseStatsSnapshot {
+  mode: 'mongodb' | 'sqlite-fallback';
+  activeDbName: string;
+  databases: DatabaseInspectionEntry[];
+}
+
+const KEY_REPORTED_COLLECTIONS = [
+  'users',
+  'posts',
+  'comments',
+  'friend_streaks',
+  'couple_streaks',
+  'group_streaks',
+  'wallets',
+  'wallet_transactions',
+  'gift_transactions',
+  'notifications',
+  'reports',
+  'admin_audit_logs',
+  'media_assets',
+  'sessions',
+] as const;
+
+async function collectCountsFromCollections(c: NPostCollections): Promise<Record<string, number>> {
+  const entries = await Promise.all(
+    KEY_REPORTED_COLLECTIONS.map(async (name) => [name, await c[name].countDocuments()] as const)
+  );
+  return Object.fromEntries(entries);
+}
+
+async function collectCountsFromMongoDb(db: Db): Promise<Record<string, number>> {
+  const existingCols = await db.listCollections({}, { nameOnly: true }).toArray();
+  const counts: Record<string, number> = {};
+  await Promise.all(
+    existingCols
+      .filter((col) => !col.name.startsWith('system.'))
+      .map(async (col) => {
+        counts[col.name] = await db.collection(col.name).countDocuments();
+      })
+  );
+  return counts;
+}
+
+function sumUserRecords(counts: Record<string, number>): number {
+  const catalogSet = new Set<string>(SYSTEM_CATALOG_COLLECTIONS);
+  let total = 0;
+  for (const [name, count] of Object.entries(counts)) {
+    if (!catalogSet.has(name)) total += count;
+  }
+  return total;
+}
+
+export async function getDatabaseStatsSnapshot(): Promise<DatabaseStatsSnapshot> {
+  const cols = await getCollections();
+  const runtime = getDatabaseRuntimeInfo();
+
+  if (runtime.mode === 'mongodb') {
+    const cfg = resolveMongoConfig();
+    if (cfg.uri) {
+      const client = await getConnectedMongoClient(cfg.uri);
+      const databases: DatabaseInspectionEntry[] = [];
+      try {
+        const listRes = await client.db('admin').admin().listDatabases({ nameOnly: true });
+        for (const d of listRes.databases) {
+          if (['admin', 'local', 'config'].includes(d.name)) continue;
+          const db = client.db(d.name);
+          const isActive = d.name === runtime.dbName;
+          if (!isActive && !(await isNPostDatabase(db))) continue;
+          const counts = await collectCountsFromMongoDb(db);
+          databases.push({
+            name: d.name,
+            isActive,
+            totalUserRecords: sumUserRecords(counts),
+            collections: counts,
+          });
+        }
+      } catch {
+        const counts = await collectCountsFromMongoDb(client.db(runtime.dbName));
+        databases.push({
+          name: runtime.dbName,
+          isActive: true,
+          totalUserRecords: sumUserRecords(counts),
+          collections: counts,
+        });
+      }
+      return {
+        mode: runtime.mode,
+        activeDbName: runtime.dbName,
+        databases: databases.sort((a, b) => Number(b.isActive) - Number(a.isActive)),
+      };
+    }
+  }
+
+  const counts = await collectCountsFromCollections(cols);
+  return {
+    mode: runtime.mode,
+    activeDbName: runtime.dbName,
+    databases: [
+      {
+        name: runtime.dbName,
+        isActive: true,
+        totalUserRecords: sumUserRecords(counts),
+        collections: counts,
+      },
+    ],
+  };
+}
+
+export async function executeAdminDatabaseWipe(options: {
+  scope: 'active' | 'all_cluster_dbs';
+  resetCatalogs?: boolean;
+}): Promise<{ wipedDatabases: string[]; stats: DatabaseStatsSnapshot }> {
+  const cols = await getCollections();
+  const runtime = getDatabaseRuntimeInfo();
+  const wipedDatabases: string[] = [];
+
+  if (runtime.mode === 'mongodb') {
+    const cfg = resolveMongoConfig();
+    if (cfg.uri) {
+      const client = await getConnectedMongoClient(cfg.uri);
+      const activeDb = client.db(runtime.dbName);
+
+      await clearUserContentCollections(cols, activeDb);
+      if (options.resetCatalogs) {
+        await Promise.all([
+          cols.platform_settings.deleteMany({}),
+          cols.role_permissions.deleteMany({}),
+          cols.gifts.deleteMany({}),
+          cols.achievements.deleteMany({}),
+        ]);
+        await seedIfEmpty(cols);
+      }
+      await cols.platform_settings.updateOne(
+        { _id: 'demo_wipe_completed_v2' },
+        {
+          $set: {
+            key: 'demo_wipe_completed_v2',
+            value: 'true',
+            updatedBy: 'admin',
+            updatedAt: new Date().toISOString(),
+          },
+        },
+        { upsert: true }
+      );
+      wipedDatabases.push(runtime.dbName);
+
+      if (options.scope === 'all_cluster_dbs') {
+        try {
+          const listRes = await client.db('admin').admin().listDatabases({ nameOnly: true });
+          for (const d of listRes.databases) {
+            if (['admin', 'local', 'config', runtime.dbName].includes(d.name)) continue;
+            const siblingDb = client.db(d.name);
+            if (!(await isNPostDatabase(siblingDb))) continue;
+            await clearMongoDatabaseUserRecords(siblingDb, { includeCatalogs: true });
+            wipedDatabases.push(d.name);
+          }
+        } catch {
+          // Cluster user lacks listDatabases privilege; active database already wiped
+        }
+      }
+
+      const stats = await getDatabaseStatsSnapshot();
+      return { wipedDatabases, stats };
+    }
+  }
+
+  await clearUserContentCollections(cols);
+  if (options.resetCatalogs) {
+    await Promise.all([
+      cols.platform_settings.deleteMany({}),
+      cols.role_permissions.deleteMany({}),
+      cols.gifts.deleteMany({}),
+      cols.achievements.deleteMany({}),
+    ]);
+    await seedIfEmpty(cols);
+  }
+  await cols.platform_settings.updateOne(
+    { _id: 'demo_wipe_completed_v2' },
+    {
+      $set: {
+        key: 'demo_wipe_completed_v2',
+        value: 'true',
+        updatedBy: 'admin',
+        updatedAt: new Date().toISOString(),
+      },
+    },
+    { upsert: true }
+  );
+  wipedDatabases.push(runtime.dbName);
+  const stats = await getDatabaseStatsSnapshot();
+  return { wipedDatabases, stats };
 }
 
 export function toNodeBuffer(raw: unknown): Buffer {

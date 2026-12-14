@@ -6,7 +6,14 @@ import path from 'node:path';
 import { Binary } from 'mongodb';
 import { escapeMongoRegex, extractCaseConflictDbName, resolveMongoConfig } from './config';
 import { openSqliteCompatDatabase, SqliteCompatCollection } from './sqliteCompat';
-import { isDuplicateKeyError, purgeAllUserAndDemoData, seedIfEmpty, toNodeBuffer } from './database';
+import {
+  isDuplicateKeyError,
+  isLegacyDemoUser,
+  purgeAllUserAndDemoData,
+  runOneTimeDemoWipeIfNeeded,
+  seedIfEmpty,
+  toNodeBuffer,
+} from './database';
 import type { NPostCollections } from './types';
 
 test('resolveMongoConfig reads MONGODB_URI and MONGODB_DB_NAME with safe defaults and placeholder detection', () => {
@@ -235,6 +242,137 @@ test('SqliteCompatCollection handles CRUD, atomic $inc/$max, duplicate keys, cle
   assert.equal(await collections.gifts.countDocuments(), 4);
   assert.equal(await collections.achievements.countDocuments(), 6);
   assert.equal(await collections.platform_settings.countDocuments(), 4);
+
+  sqlite.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('runOneTimeDemoWipeIfNeeded wipes legacy demo users and posts while preserving real Telegram accounts', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'npost-wipe-test-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const sqlite = openSqliteCompatDatabase(dbPath);
+  const col = <T extends { _id: string }>(name: string) =>
+    new SqliteCompatCollection<T>(sqlite, name);
+
+  const collections: NPostCollections = {
+    users: col('users'),
+    role_permissions: col('role_permissions'),
+    user_custom_permissions: col('user_custom_permissions'),
+    sessions: col('sessions'),
+    user_settings: col('user_settings'),
+    follows: col('follows'),
+    user_blocks: col('user_blocks'),
+    user_mutes: col('user_mutes'),
+    posts: col('posts'),
+    comments: col('comments'),
+    post_likes: col('post_likes'),
+    comment_likes: col('comment_likes'),
+    post_reposts: col('post_reposts'),
+    saved_posts: col('saved_posts'),
+    reports: col('reports'),
+    friend_streaks: col('friend_streaks'),
+    couple_streaks: col('couple_streaks'),
+    group_streaks: col('group_streaks'),
+    group_members: col('group_members'),
+    streak_checkins: col('streak_checkins'),
+    streak_invitations: col('streak_invitations'),
+    achievements: col('achievements'),
+    user_achievements: col('user_achievements'),
+    gifts: col('gifts'),
+    wallets: col('wallets'),
+    wallet_transactions: col('wallet_transactions'),
+    gift_transactions: col('gift_transactions'),
+    coin_purchases: col('coin_purchases'),
+    premium_subscriptions: col('premium_subscriptions'),
+    notifications: col('notifications'),
+    announcements: col('announcements'),
+    telegram_webhook_events: col('telegram_webhook_events'),
+    platform_settings: col('platform_settings'),
+    admin_audit_logs: col('admin_audit_logs'),
+    media_assets: col('media_assets'),
+  };
+
+  await seedIfEmpty(collections);
+  const nowIso = new Date().toISOString();
+
+  const demoUser = {
+    _id: 'u_alice',
+    telegramId: '10002',
+    username: 'alice',
+    displayName: 'Alice',
+    avatarInitials: 'A',
+    avatarColor: 'from-pink-500 to-rose-500',
+    avatarUrl: null,
+    telegramPhotoUrl: null,
+    coverUrl: null,
+    coverMimeType: null,
+    coverGradient: 'from-[#2A154B] via-[#1B1230] to-[#09080F]',
+    bio: '',
+    categoryLabel: 'Member',
+    telegramVerified: false,
+    telegramConnected: false,
+    role: 'USER' as const,
+    status: 'ACTIVE' as const,
+    timezone: 'UTC',
+    followersSeed: 0,
+    followingSeed: 0,
+    currentStreakDays: 0,
+    totalStreakDays: 0,
+    longestStreakDays: 0,
+    createdAt: nowIso,
+  };
+
+  const realUser = {
+    ...demoUser,
+    _id: 'u_9f8e7d6c5b',
+    telegramId: '598123456',
+    username: 'hamdal',
+    displayName: 'Hamdal',
+    telegramConnected: true,
+    role: 'ADMIN' as const,
+  };
+
+  assert.equal(isLegacyDemoUser(demoUser), true);
+  assert.equal(isLegacyDemoUser(realUser), false);
+
+  await collections.users.insertMany([demoUser, realUser]);
+  await collections.posts.insertMany([
+    {
+      _id: 'p_demo_1',
+      authorId: demoUser._id,
+      content: 'Demo post',
+      hashtags: [],
+      mediaUrls: [],
+      replyPolicy: 'EVERYONE',
+      quotedPostId: null,
+      viewsCount: 1,
+      moderationStatus: 'VISIBLE',
+      moderationReason: null,
+      createdAt: nowIso,
+    },
+    {
+      _id: 'p_real_1',
+      authorId: realUser._id,
+      content: 'Real post',
+      hashtags: [],
+      mediaUrls: [],
+      replyPolicy: 'EVERYONE',
+      quotedPostId: null,
+      viewsCount: 1,
+      moderationStatus: 'VISIBLE',
+      moderationReason: null,
+      createdAt: nowIso,
+    },
+  ]);
+
+  await runOneTimeDemoWipeIfNeeded(collections);
+
+  assert.equal(await collections.users.countDocuments(), 1);
+  assert.equal((await collections.users.findOne({ _id: realUser._id }))?.username, 'hamdal');
+  assert.equal(await collections.users.findOne({ _id: demoUser._id }), null);
+  assert.equal(await collections.posts.countDocuments(), 1);
+  assert.equal((await collections.posts.findOne({ _id: 'p_real_1' }))?.content, 'Real post');
+  assert.equal(await collections.posts.findOne({ _id: 'p_demo_1' }), null);
 
   sqlite.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });
