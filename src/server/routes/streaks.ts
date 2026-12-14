@@ -795,53 +795,51 @@ router.get(
     const viewerId = req.auth!.userId;
     const db = await getCollections();
 
-    const periodFactor = period === 'weekly' ? 0.65 : period === 'monthly' ? 0.85 : 1;
     let entries: LeaderboardEntryDTO[] = [];
 
     if (category === 'couple') {
-      const [rows, users] = await Promise.all([
-        db.couple_streaks.find().sort({ currentDays: -1 }).toArray(),
-        db.users.find().sort({ currentStreakDays: -1 }).limit(10).toArray(),
-      ]);
+      const rows = await db.couple_streaks
+        .find({ status: 'ACTIVE' })
+        .sort({ currentDays: -1 })
+        .limit(20)
+        .toArray();
 
-      const combined = (
-        await Promise.all([
-          ...rows.map(async (r) => {
+      const mapped = (
+        await Promise.all(
+          rows.map(async (r) => {
             const partnerId = r.userAId === viewerId ? r.userBId : r.userAId;
             const user = await getPublicUserSummary(partnerId);
             if (!user) return null;
+            const other =
+              r.userAId === viewerId || r.userBId === viewerId
+                ? null
+                : await getPublicUserSummary(r.userAId);
+            const label = other
+              ? `${other.displayName.split(' ')[0]} × ${user.displayName.split(' ')[0]}`
+              : `You × ${user.displayName.split(' ')[0]}`;
             return {
               user,
-              label: `You × ${user.displayName.split(' ')[0]}`,
-              streakDays: Math.max(1, Math.round(r.currentDays * periodFactor)),
+              label,
+              streakDays: period === 'all_time' ? r.longestDays : r.currentDays,
               isCurrentUser: r.userAId === viewerId || r.userBId === viewerId,
             };
-          }),
-          ...users.slice(0, 6).map(async (u) => {
-            const user = await getPublicUserSummary(u._id);
-            if (!user) return null;
-            return {
-              user,
-              label: user.displayName,
-              streakDays: Math.max(1, Math.round(u.currentStreakDays * 0.7 * periodFactor)),
-              isCurrentUser: u._id === viewerId,
-            };
-          }),
-        ])
+          })
+        )
       )
         .filter((item): item is NonNullable<typeof item> => item !== null)
         .sort((a, b) => b.streakDays - a.streakDays)
         .slice(0, 10);
 
-      entries = combined.map((c, idx) => ({
+      entries = mapped.map((c, idx) => ({
         rank: idx + 1,
-        delta: idx % 2 === 0 ? 1 : -1,
+        delta: 0,
         ...c,
       }));
     } else if (category === 'group') {
       const groups = await db.group_streaks
         .find({ status: 'ACTIVE' })
         .sort({ currentDays: -1 })
+        .limit(12)
         .toArray();
       entries = (
         await Promise.all(
@@ -850,10 +848,10 @@ router.get(
             if (!owner) return null;
             return {
               rank: idx + 1,
-              delta: idx === 0 ? 2 : 1,
+              delta: 0,
               user: owner,
               label: g.name,
-              streakDays: Math.max(1, Math.round(g.currentDays * periodFactor)),
+              streakDays: period === 'all_time' ? g.longestDays : g.currentDays,
               isCurrentUser: g.ownerId === viewerId,
             };
           })
@@ -862,10 +860,9 @@ router.get(
     } else {
       const users = await db.users
         .find({ status: 'ACTIVE' })
-        .sort({ currentStreakDays: -1 })
+        .sort({ currentStreakDays: -1, totalStreakDays: -1 })
         .limit(12)
         .toArray();
-      const deltas = [0, 1, 0, 2, -1, 1, 3, -1, 0, 1];
       entries = (
         await Promise.all(
           users.map(async (u, idx) => {
@@ -873,10 +870,10 @@ router.get(
             if (!summary) return null;
             return {
               rank: idx + 1,
-              delta: deltas[idx] ?? 0,
+              delta: 0,
               user: summary,
               label: u._id === viewerId ? 'You' : summary.displayName,
-              streakDays: Math.max(1, Math.round(u.currentStreakDays * periodFactor)),
+              streakDays: period === 'all_time' ? u.totalStreakDays : u.currentStreakDays,
               isCurrentUser: u._id === viewerId,
             };
           })

@@ -79,25 +79,31 @@ export function ExploreScreen() {
             Trending Right Now
           </h2>
           <div className="npost-card rounded-2xl divide-y divide-white/[0.06]">
-            {topics.map((t) => (
-              <button
-                key={t.tag}
-                type="button"
-                onClick={() => setQuery(t.tag)}
-                className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-white/[0.03] transition-colors text-left"
-              >
-                <div className="flex items-center gap-3.5">
-                  <span className="font-mono-num text-xs font-semibold text-[#706B80]">
-                    {t.rank}
-                  </span>
-                  <div>
-                    <p className="text-sm font-semibold text-white">{t.tag}</p>
-                    <p className="text-xs text-[#706B80] tabular-nums">{t.postsLabel}</p>
+            {topics.length === 0 ? (
+              <p className="p-4 text-xs text-[#706B80]">
+                No trending hashtags yet. Publish a post with #hashtags to start a trend.
+              </p>
+            ) : (
+              topics.map((t) => (
+                <button
+                  key={t.tag}
+                  type="button"
+                  onClick={() => setQuery(t.tag)}
+                  className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-white/[0.03] transition-colors text-left"
+                >
+                  <div className="flex items-center gap-3.5">
+                    <span className="font-mono-num text-xs font-semibold text-[#706B80]">
+                      {t.rank}
+                    </span>
+                    <div>
+                      <p className="text-sm font-semibold text-white">{t.tag}</p>
+                      <p className="text-xs text-[#706B80] tabular-nums">{t.postsLabel}</p>
+                    </div>
                   </div>
-                </div>
-                <ArrowUpRight className="w-4 h-4 text-[#706B80]" />
-              </button>
-            ))}
+                  <ArrowUpRight className="w-4 h-4 text-[#706B80]" />
+                </button>
+              ))
+            )}
           </div>
         </section>
 
@@ -108,6 +114,10 @@ export function ExploreScreen() {
           </h2>
           {loading && people.length === 0 ? (
             <div className="text-sm text-[#706B80] py-4">Searching community...</div>
+          ) : people.length === 0 ? (
+            <div className="npost-card rounded-2xl p-4 text-xs text-[#706B80]">
+              No other members found yet. Invite friends to join NPost!
+            </div>
           ) : (
             <div className="npost-card rounded-2xl divide-y divide-white/[0.06]">
               {people.map((person) => (

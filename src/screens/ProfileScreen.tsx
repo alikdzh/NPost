@@ -21,6 +21,7 @@ export function ProfileScreen({ username }: { username?: string }) {
   >([]);
   const [activeTab, setActiveTab] = useState<ProfileTab>('achievements');
   const [editing, setEditing] = useState(false);
+  const [editUsername, setEditUsername] = useState('');
   const [editName, setEditName] = useState('');
   const [editBio, setEditBio] = useState('');
   const [editAvatarUrl, setEditAvatarUrl] = useState<string | null>(null);
@@ -55,6 +56,7 @@ export function ProfileScreen({ username }: { username?: string }) {
       setPosts(Array.isArray(res.posts) ? res.posts : []);
       setLikedPosts(Array.isArray(res.likedPosts) ? res.likedPosts : []);
       setReplies(Array.isArray(res.replies) ? res.replies : []);
+      setEditUsername(res.profile.username || '');
       setEditName(res.profile.displayName || '');
       setEditBio(res.profile.bio || '');
       setEditAvatarUrl(
@@ -79,6 +81,7 @@ export function ProfileScreen({ username }: { username?: string }) {
 
   const openEditModal = () => {
     if (!profile) return;
+    setEditUsername(profile.username);
     setEditName(profile.displayName);
     setEditBio(profile.bio || '');
     setEditAvatarUrl(
@@ -147,6 +150,7 @@ export function ProfileScreen({ username }: { username?: string }) {
       const res = await apiFetch<{ profile: UserProfileDTO }>('/api/v1/profiles/me', {
         method: 'PATCH',
         body: JSON.stringify({
+          username: editUsername,
           displayName: editName,
           bio: editBio,
           avatarUrl: editAvatarUrl,
@@ -155,7 +159,12 @@ export function ProfileScreen({ username }: { username?: string }) {
       });
       setProfile(res.profile);
       setEditing(false);
-      await Promise.all([refreshUser(), loadProfile()]);
+      await refreshUser();
+      if (username && res.profile.username !== username) {
+        navigate(`/profile/${res.profile.username}`);
+      } else {
+        await loadProfile();
+      }
       showToast('Profile updated', 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to update profile.', 'error');
@@ -701,6 +710,22 @@ export function ProfileScreen({ username }: { username?: string }) {
                   </div>
                 </div>
 
+                <div>
+                  <label htmlFor="edit-username" className="block text-xs text-[#A5A0B5] mb-1">
+                    Username
+                  </label>
+                  <input
+                    id="edit-username"
+                    value={editUsername}
+                    onChange={(e) =>
+                      setEditUsername(e.target.value.replace(/[^a-zA-Z0-9_]/g, '').toLowerCase())
+                    }
+                    minLength={3}
+                    maxLength={24}
+                    required
+                    className="w-full bg-[#181525] border border-white/10 rounded-xl px-3.5 py-2.5 text-sm text-white font-mono-num"
+                  />
+                </div>
                 <div>
                   <label htmlFor="edit-name" className="block text-xs text-[#A5A0B5] mb-1">
                     Display name

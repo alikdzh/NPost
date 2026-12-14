@@ -90,6 +90,8 @@ export interface PostDTO {
   isLiked: boolean;
   isReposted: boolean;
   isSaved: boolean;
+  isAnonymous: boolean;
+  isOwner?: boolean;
   quotedPost?: {
     id: string;
     author: PublicUserSummary;

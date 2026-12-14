@@ -1,4 +1,5 @@
 import { getCollections } from './database';
+import { buildAnonymousAuthorSummary } from '../core/rbac';
 import type { PostDTO, PublicUserSummary, UserProfileDTO } from '../../shared/types';
 
 export async function getPublicUserSummary(userId: string): Promise<PublicUserSummary | null> {
@@ -58,7 +59,11 @@ export async function getFullUserProfile(
     }),
     db.follows.countDocuments({ followingId: targetUserId }),
     db.follows.countDocuments({ followerId: targetUserId }),
-    db.posts.countDocuments({ authorId: targetUserId, moderationStatus: 'VISIBLE' }),
+    db.posts.countDocuments({
+      authorId: targetUserId,
+      moderationStatus: 'VISIBLE',
+      isAnonymous: { $ne: true },
+    }),
     db.follows.findOne({ followerId: viewerId, followingId: targetUserId }),
     db.user_blocks.findOne({ blockerId: viewerId, blockedId: targetUserId }),
     db.user_mutes.findOne({ muterId: viewerId, mutedId: targetUserId }),
@@ -151,7 +156,10 @@ export async function hydratePostRow(postId: string, viewerId: string): Promise<
   const row = await db.posts.findOne({ _id: postId });
   if (!row) return null;
 
-  const author = await getPublicUserSummary(row.authorId);
+  const isAnonymous = Boolean(row.isAnonymous);
+  const author = isAnonymous
+    ? buildAnonymousAuthorSummary()
+    : await getPublicUserSummary(row.authorId);
   if (!author) return null;
 
   const [
@@ -176,7 +184,9 @@ export async function hydratePostRow(postId: string, viewerId: string): Promise<
   if (row.quotedPostId) {
     const qp = await db.posts.findOne({ _id: row.quotedPostId, moderationStatus: 'VISIBLE' });
     if (qp) {
-      const qAuthor = await getPublicUserSummary(qp.authorId);
+      const qAuthor = qp.isAnonymous
+        ? buildAnonymousAuthorSummary()
+        : await getPublicUserSummary(qp.authorId);
       if (qAuthor) {
         quotedPost = {
           id: qp._id,
@@ -204,6 +214,8 @@ export async function hydratePostRow(postId: string, viewerId: string): Promise<
     isLiked: Boolean(isLikedDoc),
     isReposted: Boolean(isRepostedDoc),
     isSaved: Boolean(isSavedDoc),
+    isAnonymous,
+    isOwner: row.authorId === viewerId,
     quotedPost,
     moderationStatus: row.moderationStatus,
     createdAt: row.createdAt,

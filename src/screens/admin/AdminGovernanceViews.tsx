@@ -11,13 +11,21 @@ export function AdminEconomyView({ mode = 'wallet' }: { mode?: 'gifts' | 'wallet
     gifts: { id: string; name: string; coin_price: number; category: string; enabled: number }[];
     transactions: { id: string; username: string; type: string; amount: number; title: string; created_at: string }[];
   } | null>(null);
+  const [userOptions, setUserOptions] = useState<
+    { id: string; username: string; displayName: string; telegramId: string; coinBalance: number }[]
+  >([]);
   const [adjustUserId, setAdjustUserId] = useState('');
-  const [adjustDelta, setAdjustDelta] = useState(100);
-  const [adjustReason, setAdjustReason] = useState('');
+  const [adjustDelta, setAdjustDelta] = useState(500);
+  const [adjustReason, setAdjustReason] = useState('Coin top-up via Admin');
+  const [submitting, setSubmitting] = useState(false);
 
   const load = useCallback(async () => {
-    const res = await apiFetch<typeof data>('/api/v1/admin/economy');
-    setData(res);
+    const [econRes, usersRes] = await Promise.all([
+      apiFetch<typeof data>('/api/v1/admin/economy'),
+      apiFetch<{ users: typeof userOptions }>('/api/v1/admin/users').catch(() => ({ users: [] })),
+    ]);
+    setData(econRes);
+    setUserOptions(Array.isArray(usersRes.users) ? usersRes.users : []);
   }, []);
 
   useEffect(() => {
@@ -25,40 +33,102 @@ export function AdminEconomyView({ mode = 'wallet' }: { mode?: 'gifts' | 'wallet
   }, [load]);
 
   const canAdjustWallet =
-    currentUser?.role === 'DEVELOPER' || permissions.includes('wallet.adjust');
+    currentUser?.role === 'DEVELOPER' ||
+    currentUser?.role === 'ADMIN' ||
+    permissions.includes('wallet.adjust');
 
   const handleAdjust = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!adjustUserId.trim() || submitting) return;
+    setSubmitting(true);
     try {
-      await apiFetch('/api/v1/admin/wallet/adjust', {
+      const res = await apiFetch<{
+        targetUser?: { username: string };
+        newBalance?: number;
+      }>('/api/v1/admin/wallet/adjust', {
         method: 'POST',
         body: JSON.stringify({
-          userId: adjustUserId,
+          userId: adjustUserId.trim(),
           delta: Number(adjustDelta),
-          reason: adjustReason,
+          reason: adjustReason.trim() || 'Coin top-up via Admin',
         }),
       });
-      setAdjustReason('');
-      showToast('Wallet ledger updated atomically.', 'success');
+      setAdjustReason('Coin top-up via Admin');
+      const who = res.targetUser?.username ? `@${res.targetUser.username}` : adjustUserId.trim();
+      showToast(
+        res.newBalance !== undefined
+          ? `Top-up applied to ${who}. Balance: ${res.newBalance.toLocaleString()} coins`
+          : 'Wallet ledger updated.',
+        'success'
+      );
       await load();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Wallet adjustment denied.', 'error');
+    } finally {
+      setSubmitting(false);
     }
   };
 
   return (
-    <AdminShell title={mode === 'gifts' ? 'Gift Catalog & Economy' : 'Wallet & Ledger'}>
+    <AdminShell title={mode === 'gifts' ? 'Gift Catalog & Economy' : 'Wallet & Coins'}>
       <div className="space-y-6">
         {canAdjustWallet && (
-          <form onSubmit={handleAdjust} className="npost-card rounded-2xl p-4 space-y-3">
-            <h2 className="font-display text-sm font-semibold text-white">
-              Atomic Coin Adjustment (Developer / Financial Authority)
-            </h2>
+          <form onSubmit={handleAdjust} className="npost-card rounded-2xl p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-display text-sm font-semibold text-white">
+                  Admin Coin Top-Up & Wallet Adjustment
+                </h2>
+                <p className="text-xs text-[#706B80]">
+                  Input coins to any user by selecting them or entering @username / Telegram ID.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {[100, 500, 1000, 5000, 10000].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setAdjustDelta(preset)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-mono-num font-semibold border transition-colors ${
+                      adjustDelta === preset
+                        ? 'npost-gradient text-white border-transparent'
+                        : 'bg-[#12101C] border-white/10 text-[#A5A0B5] hover:text-white'
+                    }`}
+                  >
+                    +{preset.toLocaleString()}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {userOptions.length > 0 && (
+              <div>
+                <label className="block text-[11px] text-[#706B80] mb-1">
+                  Quick pick registered user
+                </label>
+                <NPostSelect
+                  ariaLabel="Select user to top up"
+                  value={userOptions.some((u) => u.id === adjustUserId) ? adjustUserId : ''}
+                  onChange={(val) => setAdjustUserId(val)}
+                  align="left"
+                  className="w-full"
+                  buttonClassName="w-full"
+                  options={[
+                    { value: '', label: 'Select user or type @username / TG ID below...' },
+                    ...userOptions.map((u) => ({
+                      value: u.id,
+                      label: `${u.displayName} (@${u.username} · ${u.coinBalance.toLocaleString()} coins)`,
+                    })),
+                  ]}
+                />
+              </div>
+            )}
+
             <div className="grid sm:grid-cols-3 gap-3 text-xs">
               <input
                 value={adjustUserId}
                 onChange={(e) => setAdjustUserId(e.target.value)}
-                placeholder="User ID (e.g. u_...)"
+                placeholder="@username, Telegram ID, or User ID"
                 required
                 className="bg-[#12101C] border border-white/10 rounded-xl px-3 py-2.5 text-white"
               />
@@ -66,23 +136,25 @@ export function AdminEconomyView({ mode = 'wallet' }: { mode?: 'gifts' | 'wallet
                 type="number"
                 value={adjustDelta}
                 onChange={(e) => setAdjustDelta(Number(e.target.value))}
+                placeholder="Coin amount"
                 required
                 className="bg-[#12101C] border border-white/10 rounded-xl px-3 py-2.5 text-white font-mono-num"
               />
               <input
                 value={adjustReason}
                 onChange={(e) => setAdjustReason(e.target.value)}
-                placeholder="Mandatory audit reason"
+                placeholder="Top-up note / audit reason"
                 required
-                minLength={4}
+                minLength={3}
                 className="bg-[#12101C] border border-white/10 rounded-xl px-3 py-2.5 text-white"
               />
             </div>
             <button
               type="submit"
-              className="px-4 py-2 rounded-xl npost-gradient text-xs font-semibold text-white"
+              disabled={submitting || adjustDelta === 0}
+              className="px-4 py-2.5 rounded-xl npost-gradient text-xs font-semibold text-white disabled:opacity-50"
             >
-              Execute Ledger Adjustment
+              {submitting ? 'Processing...' : 'Send Coins / Update Balance'}
             </button>
           </form>
         )}
@@ -99,20 +171,28 @@ export function AdminEconomyView({ mode = 'wallet' }: { mode?: 'gifts' | 'wallet
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/[0.06]">
-                {data.transactions.map((tx) => (
-                  <tr key={tx.id}>
-                    <td className="px-4 py-3 text-white font-medium">@{tx.username}</td>
-                    <td className="px-4 py-3 text-[#A5A0B5]">{tx.type}</td>
-                    <td className="px-4 py-3 text-[#A5A0B5]">{tx.title}</td>
-                    <td
-                      className={`px-4 py-3 text-right font-mono-num font-semibold ${
-                        tx.amount > 0 ? 'text-emerald-400' : 'text-rose-300'
-                      }`}
-                    >
-                      {tx.amount > 0 ? `+${tx.amount}` : tx.amount}
+                {data.transactions.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="px-4 py-10 text-center text-sm text-[#706B80]">
+                      No wallet transactions recorded yet.
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  data.transactions.map((tx) => (
+                    <tr key={tx.id}>
+                      <td className="px-4 py-3 text-white font-medium">@{tx.username}</td>
+                      <td className="px-4 py-3 text-[#A5A0B5]">{tx.type}</td>
+                      <td className="px-4 py-3 text-[#A5A0B5]">{tx.title}</td>
+                      <td
+                        className={`px-4 py-3 text-right font-mono-num font-semibold ${
+                          tx.amount > 0 ? 'text-emerald-400' : 'text-rose-300'
+                        }`}
+                      >
+                        {tx.amount > 0 ? `+${tx.amount}` : tx.amount}
+                      </td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>
@@ -209,17 +289,21 @@ export function AdminAnnouncementsView() {
         </form>
 
         <div className="npost-card rounded-2xl divide-y divide-white/[0.06]">
-          {announcements.map((a) => (
-            <div key={a.id} className="p-4 flex items-center justify-between gap-3">
-              <div>
-                <p className="text-sm font-semibold text-white">{a.title}</p>
-                <p className="text-xs text-[#A5A0B5] mt-0.5">{a.body}</p>
+          {announcements.length === 0 ? (
+            <p className="p-8 text-center text-sm text-[#706B80]">No announcements published yet.</p>
+          ) : (
+            announcements.map((a) => (
+              <div key={a.id} className="p-4 flex items-center justify-between gap-3">
+                <div>
+                  <p className="text-sm font-semibold text-white">{a.title}</p>
+                  <p className="text-xs text-[#A5A0B5] mt-0.5">{a.body}</p>
+                </div>
+                <span className="text-xs font-mono-num text-[#B14AFF] shrink-0">
+                  {a.target_segment} · {a.delivered_count} sent
+                </span>
               </div>
-              <span className="text-xs font-mono-num text-[#B14AFF] shrink-0">
-                {a.target_segment} · {a.delivered_count} sent
-              </span>
-            </div>
-          ))}
+            ))
+          )}
         </div>
       </div>
     </AdminShell>
@@ -341,21 +425,29 @@ export function AdminAuditLogsView() {
             </tr>
           </thead>
           <tbody className="divide-y divide-white/[0.06]">
-            {logs.map((l) => (
-              <tr key={l.id}>
-                <td className="px-4 py-3 text-white font-medium">
-                  @{l.actorUsername} ({l.actor_role})
-                </td>
-                <td className="px-4 py-3 text-[#B14AFF] font-mono-num">{l.action}</td>
-                <td className="px-4 py-3 text-[#A5A0B5] font-mono-num">
-                  {l.target_entity}:{l.target_id}
-                </td>
-                <td className="px-4 py-3 text-[#A5A0B5]">{l.reason}</td>
-                <td className="px-4 py-3 text-right font-mono-num text-[#706B80]">
-                  {new Date(l.created_at).toLocaleString()}
+            {logs.length === 0 ? (
+              <tr>
+                <td colSpan={5} className="px-4 py-10 text-center text-sm text-[#706B80]">
+                  No administrative audit logs recorded yet.
                 </td>
               </tr>
-            ))}
+            ) : (
+              logs.map((l) => (
+                <tr key={l.id}>
+                  <td className="px-4 py-3 text-white font-medium">
+                    @{l.actorUsername} ({l.actor_role})
+                  </td>
+                  <td className="px-4 py-3 text-[#B14AFF] font-mono-num">{l.action}</td>
+                  <td className="px-4 py-3 text-[#A5A0B5] font-mono-num">
+                    {l.target_entity}:{l.target_id}
+                  </td>
+                  <td className="px-4 py-3 text-[#A5A0B5]">{l.reason}</td>
+                  <td className="px-4 py-3 text-right font-mono-num text-[#706B80]">
+                    {new Date(l.created_at).toLocaleString()}
+                  </td>
+                </tr>
+              ))
+            )}
           </tbody>
         </table>
       </div>

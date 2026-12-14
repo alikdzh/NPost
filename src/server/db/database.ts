@@ -211,6 +211,13 @@ export async function seedIfEmpty(c: NPostCollections): Promise<void> {
   if (missingRoleDocs.length > 0) {
     await c.role_permissions.insertMany(missingRoleDocs);
   }
+  const existingAdmin = existingRoles.find((r) => r._id === 'ADMIN');
+  if (existingAdmin && !existingAdmin.permissions.includes('wallet.adjust')) {
+    await c.role_permissions.updateOne(
+      { _id: 'ADMIN' },
+      { $set: { permissions: Array.from(new Set([...existingAdmin.permissions, 'wallet.adjust'])) } }
+    );
+  }
 
   // Ensure gift catalog exists
   if ((await c.gifts.countDocuments()) === 0) {

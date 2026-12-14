@@ -88,6 +88,13 @@ export function LeaderboardScreen() {
 
         {loading ? (
           <div className="py-10 text-center text-sm text-[#A5A0B5]">Calculating rankings...</div>
+        ) : entries.length === 0 ? (
+          <div className="npost-card rounded-2xl p-8 text-center space-y-2">
+            <p className="font-display text-sm font-semibold text-white">No rankings yet</p>
+            <p className="text-xs text-[#706B80]">
+              Start a friend, couple, or group streak to appear on the live leaderboard.
+            </p>
+          </div>
         ) : (
           <>
             {/* Podium */}
@@ -130,58 +137,60 @@ export function LeaderboardScreen() {
             )}
 
             {/* Your Circle List */}
-            <div className="space-y-2.5">
-              <h2 className="text-[11px] font-semibold tracking-wider uppercase text-[#706B80]">
-                Your Circle
-              </h2>
-              <div className="npost-card rounded-2xl divide-y divide-white/[0.06]">
-                {rest.map((item) => (
-                  <button
-                    key={`${item.rank}-${item.user.id}`}
-                    type="button"
-                    onClick={() => navigate(`/profile/${item.user.username}`)}
-                    className={`w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-white/[0.02] ${
-                      item.isCurrentUser ? 'bg-[#8B35F5]/10' : ''
-                    }`}
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <span className="font-mono-num text-xs font-semibold text-[#706B80] w-5">
-                        {String(item.rank).padStart(2, '0')}
-                      </span>
-                      <UserAvatar user={item.user} size="sm" />
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="text-sm font-semibold text-white truncate">
-                            {item.label}
-                          </span>
-                          <RoleBadge role={item.user.role} />
+            {rest.length > 0 && (
+              <div className="space-y-2.5">
+                <h2 className="text-[11px] font-semibold tracking-wider uppercase text-[#706B80]">
+                  Your Circle
+                </h2>
+                <div className="npost-card rounded-2xl divide-y divide-white/[0.06]">
+                  {rest.map((item) => (
+                    <button
+                      key={`${item.rank}-${item.user.id}`}
+                      type="button"
+                      onClick={() => navigate(`/profile/${item.user.username}`)}
+                      className={`w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-white/[0.02] ${
+                        item.isCurrentUser ? 'bg-[#8B35F5]/10' : ''
+                      }`}
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <span className="font-mono-num text-xs font-semibold text-[#706B80] w-5">
+                          {String(item.rank).padStart(2, '0')}
+                        </span>
+                        <UserAvatar user={item.user} size="sm" />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-sm font-semibold text-white truncate">
+                              {item.label}
+                            </span>
+                            <RoleBadge role={item.user.role} />
+                          </div>
+                          <p className="text-xs text-[#706B80] tabular-nums">
+                            {item.streakDays} days
+                          </p>
                         </div>
-                        <p className="text-xs text-[#706B80] tabular-nums">
-                          {item.streakDays} days
-                        </p>
                       </div>
-                    </div>
 
-                    <div className="flex items-center gap-1 text-xs font-mono-num shrink-0">
-                      {item.delta > 0 ? (
-                        <span className="text-emerald-400 flex items-center gap-0.5">
-                          <ArrowUpRight className="w-3.5 h-3.5" />+{item.delta}
-                        </span>
-                      ) : item.delta < 0 ? (
-                        <span className="text-rose-400 flex items-center gap-0.5">
-                          <ArrowDownRight className="w-3.5 h-3.5" />
-                          {item.delta}
-                        </span>
-                      ) : (
-                        <span className="text-[#706B80] flex items-center">
-                          <Minus className="w-3.5 h-3.5" />
-                        </span>
-                      )}
-                    </div>
-                  </button>
-                ))}
+                      <div className="flex items-center gap-1 text-xs font-mono-num shrink-0">
+                        {item.delta > 0 ? (
+                          <span className="text-emerald-400 flex items-center gap-0.5">
+                            <ArrowUpRight className="w-3.5 h-3.5" />+{item.delta}
+                          </span>
+                        ) : item.delta < 0 ? (
+                          <span className="text-rose-400 flex items-center gap-0.5">
+                            <ArrowDownRight className="w-3.5 h-3.5" />
+                            {item.delta}
+                          </span>
+                        ) : (
+                          <span className="text-[#706B80] flex items-center">
+                            <Minus className="w-3.5 h-3.5" />
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
+            )}
           </>
         )}
       </div>

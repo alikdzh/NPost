@@ -11,6 +11,7 @@ import {
   requirePermission,
 } from '../middleware/auth';
 import { ALL_PERMISSIONS, PermissionKey, RoleName } from '../../shared/types';
+import { realtimeHub } from '../ws';
 
 const router = Router();
 
@@ -102,15 +103,45 @@ router.get(
       };
     });
 
-    const activitySeries = [
-      { day: 'Mon', users: Math.max(4, totalUsers - 3), posts: 12, checkins: 19 },
-      { day: 'Tue', users: Math.max(5, totalUsers - 2), posts: 15, checkins: 24 },
-      { day: 'Wed', users: Math.max(5, totalUsers - 2), posts: 18, checkins: 28 },
-      { day: 'Thu', users: Math.max(6, totalUsers - 1), posts: 21, checkins: 31 },
-      { day: 'Fri', users: Math.max(6, totalUsers - 1), posts: 24, checkins: 34 },
-      { day: 'Sat', users: totalUsers, posts: Math.max(20, totalPosts * 4), checkins: 38 },
-      { day: 'Sun', users: totalUsers, posts: Math.max(22, totalPosts * 5), checkins: 42 },
-    ];
+    const now = new Date();
+    const dayKeys: { dayKey: string; label: string }[] = [];
+    const weekdayLabels = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    for (let i = 6; i >= 0; i -= 1) {
+      const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - i));
+      dayKeys.push({
+        dayKey: d.toISOString().slice(0, 10),
+        label: weekdayLabels[d.getUTCDay()],
+      });
+    }
+    const startIso = `${dayKeys[0].dayKey}T00:00:00.000Z`;
+    const [recentUsers, recentPosts, recentCheckins] = await Promise.all([
+      db.users.find({ createdAt: { $gte: startIso } }).toArray(),
+      db.posts.find({ createdAt: { $gte: startIso } }).toArray(),
+      db.streak_checkins.find({ createdAt: { $gte: startIso } }).toArray(),
+    ]);
+
+    const usersByDay = new Map<string, number>();
+    for (const u of recentUsers) {
+      const k = u.createdAt.slice(0, 10);
+      usersByDay.set(k, (usersByDay.get(k) ?? 0) + 1);
+    }
+    const postsByDay = new Map<string, number>();
+    for (const p of recentPosts) {
+      const k = p.createdAt.slice(0, 10);
+      postsByDay.set(k, (postsByDay.get(k) ?? 0) + 1);
+    }
+    const checkinsByDay = new Map<string, number>();
+    for (const c of recentCheckins) {
+      const k = (c.dayKey || c.createdAt).slice(0, 10);
+      checkinsByDay.set(k, (checkinsByDay.get(k) ?? 0) + 1);
+    }
+
+    const activitySeries = dayKeys.map(({ dayKey, label }) => ({
+      day: label,
+      users: usersByDay.get(dayKey) ?? 0,
+      posts: postsByDay.get(dayKey) ?? 0,
+      checkins: checkinsByDay.get(dayKey) ?? 0,
+    }));
 
     res.json({
       metrics: {
@@ -312,8 +343,11 @@ router.get(
           moderationReason: p.moderationReason,
           viewsCount: p.viewsCount,
           createdAt: p.createdAt,
+          isAnonymous: Boolean(p.isAnonymous),
+          authorId: p.authorId,
           username: a?.username ?? 'unknown',
           displayName: a?.displayName ?? 'Unknown',
+          authorTelegramId: a?.telegramId ?? '',
           authorRole: a?.role ?? 'USER',
         };
       }),
@@ -637,9 +671,9 @@ router.get(
 );
 
 const walletAdjustSchema = z.object({
-  userId: z.string().min(1),
-  delta: z.number().int().min(-100000).max(100000).refine((v) => v !== 0, 'Delta cannot be 0'),
-  reason: z.string().trim().min(4).max(200),
+  userId: z.string().trim().min(1, 'User ID, @username, or Telegram ID is required.'),
+  delta: z.number().int().min(-1_000_000).max(1_000_000).refine((v) => v !== 0, 'Amount cannot be 0'),
+  reason: z.string().trim().min(3).max(200),
 });
 
 router.post(
@@ -648,22 +682,44 @@ router.post(
   asyncHandler(async (req, res) => {
     const parsed = walletAdjustSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid adjustment.' });
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid coin adjustment.' });
       return;
     }
 
     const db = await getCollections();
-    const wallet = await db.wallets.findOne({ _id: parsed.data.userId });
-    if (!wallet) {
-      res.status(404).json({ error: 'Target wallet not found.' });
+    const rawTarget = parsed.data.userId.trim();
+    const normalizedHandle = rawTarget.replace(/^@+/, '').toLowerCase();
+
+    const targetUser = await db.users.findOne({
+      $or: [
+        { _id: rawTarget },
+        { username: normalizedHandle },
+        { telegramId: rawTarget },
+      ],
+    });
+    if (!targetUser) {
+      res.status(404).json({ error: `User "${rawTarget}" not found.` });
       return;
     }
 
     const nowIso = new Date().toISOString();
+    let wallet = await db.wallets.findOne({ _id: targetUser._id });
+    if (!wallet) {
+      wallet = {
+        _id: targetUser._id,
+        userId: targetUser._id,
+        balance: 0,
+        totalEarned: 0,
+        totalSpent: 0,
+        updatedAt: nowIso,
+      };
+      await db.wallets.insertOne(wallet);
+    }
+
     if (parsed.data.delta < 0) {
       const absDelta = Math.abs(parsed.data.delta);
       const upd = await db.wallets.updateOne(
-        { _id: parsed.data.userId, balance: { $gte: absDelta } },
+        { _id: targetUser._id, balance: { $gte: absDelta } },
         { $inc: { balance: parsed.data.delta, totalSpent: absDelta }, $set: { updatedAt: nowIso } }
       );
       if (upd.modifiedCount === 0) {
@@ -672,35 +728,65 @@ router.post(
       }
     } else {
       await db.wallets.updateOne(
-        { _id: parsed.data.userId },
+        { _id: targetUser._id },
         { $inc: { balance: parsed.data.delta, totalEarned: parsed.data.delta }, $set: { updatedAt: nowIso } }
       );
     }
 
     const nextBalance = wallet.balance + parsed.data.delta;
-    await db.wallet_transactions.insertOne({
-      _id: `wtx_${crypto.randomUUID().slice(0, 10)}`,
-      userId: parsed.data.userId,
-      type: 'ADMIN_ADJUSTMENT',
-      amount: parsed.data.delta,
-      title: 'Official NPost Adjustment',
-      subtitle: parsed.data.reason,
-      createdAt: nowIso,
-    });
+    await Promise.all([
+      db.wallet_transactions.insertOne({
+        _id: `wtx_${crypto.randomUUID().slice(0, 10)}`,
+        userId: targetUser._id,
+        type: 'ADMIN_ADJUSTMENT',
+        amount: parsed.data.delta,
+        title: parsed.data.delta > 0 ? 'Admin Coin Top-Up' : 'Official NPost Adjustment',
+        subtitle: parsed.data.reason,
+        createdAt: nowIso,
+      }),
+      db.notifications.insertOne({
+        _id: `n_${crypto.randomUUID().slice(0, 10)}`,
+        userId: targetUser._id,
+        category: 'SYSTEM',
+        type: 'COIN_TOPUP',
+        actorId: req.auth!.userId,
+        title:
+          parsed.data.delta > 0
+            ? `You received +${parsed.data.delta.toLocaleString()} NPost Coins`
+            : `Wallet adjusted (${parsed.data.delta.toLocaleString()} Coins)`,
+        body: parsed.data.reason,
+        invitationId: null,
+        invitationType: null,
+        targetRoute: '/wallet',
+        isRead: false,
+        createdAt: nowIso,
+      }),
+    ]);
+
+    realtimeHub.broadcast({ type: 'NOTIFICATION_NEW', payload: { userId: targetUser._id } });
 
     await recordAudit({
       actorId: req.auth!.userId,
       actorRole: req.auth!.role,
-      action: 'WALLET_ADJUSTMENT',
+      action: parsed.data.delta > 0 ? 'WALLET_TOPUP' : 'WALLET_ADJUSTMENT',
       targetEntity: 'WALLET',
-      targetId: parsed.data.userId,
-      previousState: { balance: wallet.balance },
-      newState: { balance: nextBalance, delta: parsed.data.delta },
+      targetId: targetUser._id,
+      previousState: { balance: wallet.balance, username: targetUser.username },
+      newState: { balance: nextBalance, delta: parsed.data.delta, username: targetUser.username },
       reason: parsed.data.reason,
       ip: req.ip,
     });
 
-    res.json({ ok: true, previousBalance: wallet.balance, newBalance: nextBalance });
+    res.json({
+      ok: true,
+      targetUser: {
+        id: targetUser._id,
+        username: targetUser.username,
+        displayName: targetUser.displayName,
+      },
+      previousBalance: wallet.balance,
+      newBalance: nextBalance,
+    });
   })
 );
 

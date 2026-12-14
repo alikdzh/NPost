@@ -26,10 +26,58 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<RoleName, PermissionKey[]> = {
     'analytics.view',
     'announcements.manage',
     'wallet.view',
+    'wallet.adjust',
     'audit_logs.view',
   ],
   DEVELOPER: [...ALL_PERMISSIONS],
 };
+
+export const RESERVED_USERNAMES = new Set([
+  'anonymous',
+  'admin',
+  'administrator',
+  'system',
+  'support',
+  'moderator',
+  'developer',
+  'npost',
+  'official',
+  'staff',
+]);
+
+export function validateAndNormalizeUsername(
+  raw: string
+): { ok: true; username: string } | { ok: false; error: string } {
+  const normalized = raw.trim().replace(/^@+/, '').toLowerCase();
+  if (!/^[a-z0-9_]{3,24}$/.test(normalized)) {
+    return {
+      ok: false,
+      error: 'Username must be 3–24 characters using only lowercase letters, numbers, or underscores.',
+    };
+  }
+  if (RESERVED_USERNAMES.has(normalized)) {
+    return {
+      ok: false,
+      error: 'This username is reserved by the platform.',
+    };
+  }
+  return { ok: true, username: normalized };
+}
+
+export function buildAnonymousAuthorSummary() {
+  return {
+    id: 'anonymous',
+    username: 'anonymous',
+    displayName: 'Anonymous',
+    avatarInitials: '?',
+    avatarColor: 'from-[#2D2448] to-[#1A152B]',
+    avatarUrl: null,
+    role: 'USER' as const,
+    telegramVerified: false,
+    isPremium: false,
+    categoryLabel: 'Anonymous',
+  };
+}
 
 export function isValidRole(role: string): role is RoleName {
   return role in ROLE_HIERARCHY;

@@ -1,9 +1,10 @@
 import crypto from 'node:crypto';
 import express, { Router } from 'express';
 import { z } from 'zod';
-import { getCollections, toNodeBuffer, toStorageBinary } from '../db/database';
+import { getCollections, isDuplicateKeyError, toNodeBuffer, toStorageBinary } from '../db/database';
 import { escapeMongoRegex } from '../db/config';
 import { getFullUserProfile, getPublicUserSummary, hydratePostRow } from '../db/queries';
+import { validateAndNormalizeUsername } from '../core/rbac';
 import { asyncHandler, rateLimit, requireActiveAccount, requireAuth } from '../middleware/auth';
 import {
   isAllowedProfileMediaUrl,
@@ -41,6 +42,7 @@ router.get(
       const allowedSet = new Set([viewerId, ...followDocs.map((f) => f.followingId)]);
       for (const ex of excludedIds) allowedSet.delete(ex);
       filter.authorId = { $in: Array.from(allowedSet) };
+      filter.isAnonymous = { $ne: true };
     } else if (excludedIds.length > 0) {
       filter.authorId = { $nin: excludedIds };
     }
@@ -115,6 +117,7 @@ const createPostSchema = z.object({
     .optional(),
   replyPolicy: z.enum(['EVERYONE', 'FOLLOWERS', 'MENTIONED']).default('EVERYONE'),
   quotedPostId: z.string().optional(),
+  isAnonymous: z.boolean().optional().default(false),
 });
 
 router.post(
@@ -149,6 +152,7 @@ router.post(
       mediaUrls: parsed.data.mediaUrls ?? [],
       replyPolicy: parsed.data.replyPolicy,
       quotedPostId: parsed.data.quotedPostId ?? null,
+      isAnonymous: Boolean(parsed.data.isAnonymous),
       viewsCount: 1,
       moderationStatus: 'VISIBLE',
       moderationReason: null,
@@ -464,7 +468,7 @@ router.get(
   '/profiles/:username',
   requireAuth,
   asyncHandler(async (req, res) => {
-    const username = String(req.params.username).replace(/^@/, '');
+    const username = String(req.params.username).replace(/^@/, '').toLowerCase();
     const db = await getCollections();
     const user = await db.users.findOne({ username });
     if (!user) {
@@ -475,7 +479,7 @@ router.get(
     const [profile, postsRows, likedDocs, commentRows] = await Promise.all([
       getFullUserProfile(user._id, req.auth!.userId),
       db.posts
-        .find({ authorId: user._id, moderationStatus: 'VISIBLE' })
+        .find({ authorId: user._id, moderationStatus: 'VISIBLE', isAnonymous: { $ne: true } })
         .sort({ createdAt: -1 })
         .limit(30)
         .toArray(),
@@ -680,8 +684,9 @@ router.get(
 );
 
 const editProfileSchema = z.object({
-  displayName: z.string().trim().min(2).max(50),
-  bio: z.string().trim().max(200),
+  username: z.string().trim().min(1).max(30).optional(),
+  displayName: z.string().trim().min(2).max(50).optional(),
+  bio: z.string().trim().max(200).optional(),
   categoryLabel: z.string().trim().max(40).optional(),
   timezone: z.string().trim().max(64).optional(),
   avatarUrl: z
@@ -709,15 +714,43 @@ router.patch(
     }
     const db = await getCollections();
     const userId = req.auth!.userId;
-    const initials = parsed.data.displayName.slice(0, 1).toUpperCase();
-
     const current = await db.users.findOne({ _id: userId });
-    const nextAvatarUrl =
-      parsed.data.avatarUrl !== undefined ? parsed.data.avatarUrl : (current?.avatarUrl ?? null);
-    const nextCoverUrl =
-      parsed.data.coverUrl !== undefined ? parsed.data.coverUrl : (current?.coverUrl ?? null);
+    if (!current) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
 
-    let nextCoverMimeType = current?.coverMimeType ?? null;
+    let nextUsername = current.username;
+    if (parsed.data.username !== undefined) {
+      const checkedUsername = validateAndNormalizeUsername(parsed.data.username);
+      if (!checkedUsername.ok) {
+        res.status(400).json({ error: checkedUsername.error });
+        return;
+      }
+      if (checkedUsername.username !== current.username) {
+        const collision = await db.users.findOne({
+          username: checkedUsername.username,
+          _id: { $ne: userId },
+        });
+        if (collision) {
+          res.status(409).json({ error: 'Username is already taken.' });
+          return;
+        }
+        nextUsername = checkedUsername.username;
+      }
+    }
+
+    const nextDisplayName =
+      parsed.data.displayName !== undefined ? parsed.data.displayName : current.displayName;
+    const initials = nextDisplayName.slice(0, 1).toUpperCase() || current.avatarInitials;
+    const nextBio = parsed.data.bio !== undefined ? parsed.data.bio : current.bio;
+
+    const nextAvatarUrl =
+      parsed.data.avatarUrl !== undefined ? parsed.data.avatarUrl : (current.avatarUrl ?? null);
+    const nextCoverUrl =
+      parsed.data.coverUrl !== undefined ? parsed.data.coverUrl : (current.coverUrl ?? null);
+
+    let nextCoverMimeType = current.coverMimeType ?? null;
     if (parsed.data.coverUrl !== undefined) {
       if (!nextCoverUrl) {
         nextCoverMimeType = null;
@@ -735,9 +768,10 @@ router.patch(
     }
 
     const updateSet: Record<string, unknown> = {
-      displayName: parsed.data.displayName,
+      username: nextUsername,
+      displayName: nextDisplayName,
       avatarInitials: initials,
-      bio: parsed.data.bio,
+      bio: nextBio,
       avatarUrl: nextAvatarUrl,
       coverUrl: nextCoverUrl,
       coverMimeType: nextCoverMimeType,
@@ -749,7 +783,15 @@ router.patch(
       updateSet.timezone = parsed.data.timezone;
     }
 
-    await db.users.updateOne({ _id: userId }, { $set: updateSet });
+    try {
+      await db.users.updateOne({ _id: userId }, { $set: updateSet });
+    } catch (err) {
+      if (isDuplicateKeyError(err)) {
+        res.status(409).json({ error: 'Username is already taken.' });
+        return;
+      }
+      throw err;
+    }
 
     const cleanupOldMedia = async (
       oldUrl: string | null | undefined,
@@ -761,10 +803,10 @@ router.patch(
       }
     };
     if (parsed.data.avatarUrl !== undefined) {
-      await cleanupOldMedia(current?.avatarUrl, nextAvatarUrl);
+      await cleanupOldMedia(current.avatarUrl, nextAvatarUrl);
     }
     if (parsed.data.coverUrl !== undefined) {
-      await cleanupOldMedia(current?.coverUrl, nextCoverUrl);
+      await cleanupOldMedia(current.coverUrl, nextCoverUrl);
     }
 
     res.json({ profile: await getFullUserProfile(userId, userId) });
@@ -884,11 +926,7 @@ router.get(
 
     const allPosts = await db.posts.find({ moderationStatus: 'VISIBLE' }).toArray();
 
-    const tagCounts = new Map<string, number>([
-      ['#DailyMomentum', 18400],
-      ['#OOTD', 12800],
-      ['#BuildInPublic', 8200],
-    ]);
+    const tagCounts = new Map<string, number>();
 
     for (const p of allPosts) {
       for (const tag of p.hashtags ?? []) {

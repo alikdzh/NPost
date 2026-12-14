@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   Bookmark,
+  EyeOff,
   Flag,
   Gift,
   Heart,
@@ -41,6 +42,7 @@ export function formatCompactNumber(n: number): string {
 export function PostCard({ post, onUpdate, compact = false }: PostCardProps) {
   const { navigate, showToast } = useNPostStore();
   const [menuOpen, setMenuOpen] = useState(false);
+  const isAnonymousPost = Boolean(post.isAnonymous || post.author.id === 'anonymous');
 
   const toggleLike = async () => {
     const optimistic: PostDTO = {
@@ -131,34 +133,56 @@ export function PostCard({ post, onUpdate, compact = false }: PostCardProps) {
   return (
     <article className="px-4 py-4 border-b border-white/[0.08] hover:bg-white/[0.015] transition-colors">
       <div className="flex items-start gap-3">
-        <button
-          type="button"
-          onClick={() => navigate(`/profile/${post.author.username}`)}
-          aria-label={`View profile of ${post.author.displayName}`}
-          className="shrink-0 rounded-full focus-visible:outline-2 focus-visible:outline-[#B14AFF]"
-        >
-          <UserAvatar user={post.author} size="md" />
-        </button>
+        {isAnonymousPost ? (
+          <div className="shrink-0 rounded-full" aria-label="Anonymous author">
+            <UserAvatar user={post.author} size="md" />
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => navigate(`/profile/${post.author.username}`)}
+            aria-label={`View profile of ${post.author.displayName}`}
+            className="shrink-0 rounded-full focus-visible:outline-2 focus-visible:outline-[#B14AFF]"
+          >
+            <UserAvatar user={post.author} size="md" />
+          </button>
+        )}
 
         <div className="flex-1 min-w-0">
           {/* Header Row */}
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
               <div className="flex items-center flex-wrap gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => navigate(`/profile/${post.author.username}`)}
-                  className="font-display font-semibold text-sm text-white hover:underline truncate"
-                >
-                  {post.author.displayName}
-                </button>
-                <VerifiedBadge
-                  telegramVerified={post.author.telegramVerified}
-                  isPremium={post.author.isPremium}
-                />
-                <RoleBadge role={post.author.role} />
+                {isAnonymousPost ? (
+                  <>
+                    <span className="font-display font-semibold text-sm text-white truncate">
+                      Anonymous
+                    </span>
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#8B35F5]/20 border border-[#B14AFF]/40 text-[9px] font-semibold uppercase tracking-wider text-[#D4A6FF]">
+                      <EyeOff className="w-2.5 h-2.5" />
+                      <span>Anonymous</span>
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => navigate(`/profile/${post.author.username}`)}
+                      className="font-display font-semibold text-sm text-white hover:underline truncate"
+                    >
+                      {post.author.displayName}
+                    </button>
+                    <VerifiedBadge
+                      telegramVerified={post.author.telegramVerified}
+                      isPremium={post.author.isPremium}
+                    />
+                    <RoleBadge role={post.author.role} />
+                  </>
+                )}
               </div>
-              <p className="text-xs text-[#706B80] truncate">@{post.author.username}</p>
+              <p className="text-xs text-[#706B80] truncate">
+                {isAnonymousPost ? 'Hidden identity' : `@${post.author.username}`}
+              </p>
             </div>
 
             <div className="relative">
@@ -172,25 +196,29 @@ export function PostCard({ post, onUpdate, compact = false }: PostCardProps) {
               </button>
               {menuOpen && (
                 <div className="absolute right-0 mt-1 w-44 bg-[#211B32] border border-white/10 rounded-xl shadow-xl py-1 z-20 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      navigate(`/send-gift/${post.author.id}`);
-                    }}
-                    className="w-full px-3 py-2 text-left text-white hover:bg-white/5 flex items-center gap-2"
-                  >
-                    <Gift className="w-3.5 h-3.5 text-[#B14AFF]" />
-                    <span>Send a gift</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleMute}
-                    className="w-full px-3 py-2 text-left text-[#A5A0B5] hover:bg-white/5 flex items-center gap-2"
-                  >
-                    <VolumeX className="w-3.5 h-3.5" />
-                    <span>Mute @{post.author.username}</span>
-                  </button>
+                  {!isAnonymousPost && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          navigate(`/send-gift/${post.author.id}`);
+                        }}
+                        className="w-full px-3 py-2 text-left text-white hover:bg-white/5 flex items-center gap-2"
+                      >
+                        <Gift className="w-3.5 h-3.5 text-[#B14AFF]" />
+                        <span>Send a gift</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleMute}
+                        className="w-full px-3 py-2 text-left text-[#A5A0B5] hover:bg-white/5 flex items-center gap-2"
+                      >
+                        <VolumeX className="w-3.5 h-3.5" />
+                        <span>Mute @{post.author.username}</span>
+                      </button>
+                    </>
+                  )}
                   <button
                     type="button"
                     onClick={handleReport}
@@ -251,25 +279,30 @@ export function PostCard({ post, onUpdate, compact = false }: PostCardProps) {
           )}
 
           {/* Quoted Post */}
-          {post.quotedPost && (
-            <button
-              type="button"
-              onClick={() => navigate(`/post/${post.quotedPost!.id}`)}
-              className="mt-3 w-full text-left rounded-2xl bg-[#181525] border border-white/[0.08] p-3.5 hover:border-[#B14AFF]/40 transition-colors"
-            >
-              <div className="flex items-center gap-1.5 flex-wrap">
-                <UserAvatar user={post.quotedPost.author} size="xs" />
-                <span className="text-xs font-semibold text-white">
-                  {post.quotedPost.author.displayName}
-                </span>
-                <RoleBadge role={post.quotedPost.author.role} />
-                <span className="text-xs text-[#706B80]">@{post.quotedPost.author.username}</span>
-              </div>
-              <p className="text-xs text-[#A5A0B5] mt-2 line-clamp-3 leading-relaxed">
-                {post.quotedPost.content}
-              </p>
-            </button>
-          )}
+          {post.quotedPost && (() => {
+            const isQuotedAnon = post.quotedPost.author.id === 'anonymous';
+            return (
+              <button
+                type="button"
+                onClick={() => navigate(`/post/${post.quotedPost!.id}`)}
+                className="mt-3 w-full text-left rounded-2xl bg-[#181525] border border-white/[0.08] p-3.5 hover:border-[#B14AFF]/40 transition-colors"
+              >
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <UserAvatar user={post.quotedPost.author} size="xs" />
+                  <span className="text-xs font-semibold text-white">
+                    {isQuotedAnon ? 'Anonymous' : post.quotedPost.author.displayName}
+                  </span>
+                  {!isQuotedAnon && <RoleBadge role={post.quotedPost.author.role} />}
+                  <span className="text-xs text-[#706B80]">
+                    {isQuotedAnon ? 'Hidden identity' : `@${post.quotedPost.author.username}`}
+                  </span>
+                </div>
+                <p className="text-xs text-[#A5A0B5] mt-2 line-clamp-3 leading-relaxed">
+                  {post.quotedPost.content}
+                </p>
+              </button>
+            );
+          })()}
 
           {/* Hashtags & Metadata */}
           <div className="mt-3 flex items-center justify-between gap-2 flex-wrap text-xs">

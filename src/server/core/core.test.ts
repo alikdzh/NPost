@@ -2,11 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import {
+  buildAnonymousAuthorSummary,
   canAssignRole,
   hasPermission,
   isEnvElevatedAdmin,
   parseTelegramIdAllowlist,
   resolveEnvAssignedRole,
+  validateAndNormalizeUsername,
 } from './rbac';
 import { signSessionToken, verifySessionToken, verifyTelegramInitData } from './telegramAuth';
 import {
@@ -146,6 +148,27 @@ test('Env-based Telegram ID allowlist validates ADMIN and DEVELOPER roles safely
 
   assert.equal(isEnvElevatedAdmin('111222333', env), true);
   assert.equal(isEnvElevatedAdmin('777000111', env), false);
+});
+
+test('Username validation normalizes handles, enforces format, and blocks reserved names', () => {
+  assert.deepEqual(validateAndNormalizeUsername(' @Alik_Dev01 '), { ok: true, username: 'alik_dev01' });
+  assert.equal(validateAndNormalizeUsername('ab').ok, false);
+  assert.equal(validateAndNormalizeUsername('bad-handle!').ok, false);
+  assert.equal(validateAndNormalizeUsername('anonymous').ok, false);
+  assert.equal(validateAndNormalizeUsername('@ADMIN').ok, false);
+  assert.equal(validateAndNormalizeUsername('system').ok, false);
+});
+
+test('ADMIN role includes wallet.adjust permission and anonymous summary hides all author identity', () => {
+  assert.equal(hasPermission('ADMIN', [], 'wallet.adjust'), true);
+  const anon = buildAnonymousAuthorSummary();
+  assert.equal(anon.id, 'anonymous');
+  assert.equal(anon.username, 'anonymous');
+  assert.equal(anon.displayName, 'Anonymous');
+  assert.equal(anon.avatarUrl, null);
+  assert.equal(anon.role, 'USER');
+  assert.equal(anon.telegramVerified, false);
+  assert.equal(anon.isPremium, false);
 });
 
 test('Streak engine enforces idempotency, timezone day boundaries, and milestone rewards', () => {

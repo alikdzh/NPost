@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { AtSign, Globe, Hash, ImagePlus, X } from 'lucide-react';
+import { AtSign, EyeOff, Globe, Hash, ImagePlus, X } from 'lucide-react';
 import type { PostDTO } from '../shared/types';
 import { apiFetch } from '../lib/api';
 import { useNPostStore } from '../stores/useNPostStore';
@@ -11,6 +11,7 @@ export function CreatePostScreen() {
   const { currentUser, openModal, showToast } = useNPostStore();
   const [content, setContent] = useState('');
   const [replyPolicy, setReplyPolicy] = useState<'EVERYONE' | 'FOLLOWERS' | 'MENTIONED'>('EVERYONE');
+  const [isAnonymous, setIsAnonymous] = useState(false);
   const [mediaUrls, setMediaUrls] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -54,10 +55,12 @@ export function CreatePostScreen() {
           content: content.trim(),
           mediaUrls,
           replyPolicy,
+          isAnonymous,
         }),
       });
       setContent('');
       setMediaUrls([]);
+      setIsAnonymous(false);
       openModal({ kind: 'POST_LIVE', postId: res.post.id });
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to publish post.', 'error');
@@ -72,13 +75,32 @@ export function CreatePostScreen() {
         {currentUser && (
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-3">
-              <UserAvatar user={currentUser} size="md" />
+              {isAnonymous ? (
+                <UserAvatar
+                  user={{
+                    displayName: 'Anonymous',
+                    avatarInitials: '?',
+                    avatarColor: 'from-[#2D2448] to-[#1A152B]',
+                    avatarUrl: null,
+                  }}
+                  size="md"
+                />
+              ) : (
+                <UserAvatar user={currentUser} size="md" />
+              )}
               <div>
                 <div className="flex items-center gap-1.5">
                   <span className="font-display text-sm font-semibold text-white">
-                    {currentUser.displayName}
+                    {isAnonymous ? 'Anonymous' : currentUser.displayName}
                   </span>
-                  <RoleBadge role={currentUser.role} />
+                  {isAnonymous ? (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#8B35F5]/20 border border-[#B14AFF]/40 text-[9px] font-semibold uppercase tracking-wider text-[#D4A6FF]">
+                      <EyeOff className="w-2.5 h-2.5" />
+                      <span>Hidden Identity</span>
+                    </span>
+                  ) : (
+                    <RoleBadge role={currentUser.role} />
+                  )}
                 </div>
                 <NPostSelect
                   ariaLabel="Who can reply"
@@ -103,7 +125,11 @@ export function CreatePostScreen() {
           <textarea
             value={content}
             onChange={(e) => setContent(e.target.value)}
-            placeholder="What's happening in your world today?"
+            placeholder={
+              isAnonymous
+                ? 'Share a thought anonymously with the NPost community...'
+                : "What's happening in your world today?"
+            }
             maxLength={300}
             rows={5}
             aria-label="Post content"
@@ -134,7 +160,33 @@ export function CreatePostScreen() {
           </div>
         </div>
 
-        {/* Composer Tool Grid matching PDF Create Post */}
+        {/* Anonymous Posting Option */}
+        <label className="npost-card rounded-2xl p-3.5 flex items-center justify-between gap-3 cursor-pointer hover:border-[#B14AFF]/40 transition-colors">
+          <div className="flex items-center gap-3 min-w-0">
+            <div
+              className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 transition-colors ${
+                isAnonymous ? 'npost-gradient text-white' : 'bg-[#211B32] text-[#B14AFF]'
+              }`}
+            >
+              <EyeOff className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-white">Post as Anonymous</p>
+              <p className="text-xs text-[#706B80]">
+                Hide your name, @username, and profile from the public feed.
+              </p>
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            checked={isAnonymous}
+            onChange={(e) => setIsAnonymous(e.target.checked)}
+            aria-label="Post as Anonymous"
+            className="w-4 h-4 accent-[#8B35F5] shrink-0"
+          />
+        </label>
+
+        {/* Composer Tool Grid */}
         <div className="grid grid-cols-2 gap-2.5 text-xs">
           <input
             ref={fileRef}
@@ -188,10 +240,12 @@ export function CreatePostScreen() {
             disabled={!content.trim() || submitting}
             className="w-full py-3.5 rounded-xl npost-gradient disabled:opacity-40 text-sm font-semibold text-white shadow-lg shadow-[#8B35F5]/25 min-h-[48px]"
           >
-            {submitting ? 'Publishing...' : 'Publish'}
+            {submitting ? 'Publishing...' : isAnonymous ? 'Publish Anonymously' : 'Publish'}
           </button>
           <p className="text-center text-xs text-[#706B80]">
-            Your post will appear in your followers’ feeds.
+            {isAnonymous
+              ? 'Your post will appear anonymously on the public feed.'
+              : 'Your post will appear in your followers’ feeds.'}
           </p>
         </div>
       </form>

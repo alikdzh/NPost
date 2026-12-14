@@ -108,7 +108,8 @@ export async function resolveAuthFromHeader(
 
   const mergedPerms = Array.from(
     new Set<PermissionKey>([
-      ...(rolePermDoc?.permissions ?? DEFAULT_ROLE_PERMISSIONS[effectiveRole] ?? []),
+      ...(DEFAULT_ROLE_PERMISSIONS[effectiveRole] ?? []),
+      ...(rolePermDoc?.permissions ?? []),
       ...(customPermDoc?.permissions ?? []),
     ])
   );

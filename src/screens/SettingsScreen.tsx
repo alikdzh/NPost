@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { ChevronRight, Crown, Shield, Wallet } from 'lucide-react';
-import type { UserSettingsDTO } from '../shared/types';
+import { AtSign, Check, ChevronRight, Crown, Shield, Wallet } from 'lucide-react';
+import type { UserProfileDTO, UserSettingsDTO } from '../shared/types';
 import { apiFetch } from '../lib/api';
 import { useNPostStore } from '../stores/useNPostStore';
 import { AppShell } from '../components/layout/AppShell';
@@ -11,6 +11,7 @@ export function SettingsScreen() {
   const {
     currentUser,
     navigate,
+    refreshUser,
     showToast,
     authMode,
     previewAccounts,
@@ -18,12 +19,42 @@ export function SettingsScreen() {
     botUsername,
   } = useNPostStore();
   const [settings, setSettings] = useState<UserSettingsDTO | null>(null);
+  const [usernameInput, setUsernameInput] = useState(currentUser?.username || '');
+  const [savingUsername, setSavingUsername] = useState(false);
+
+  useEffect(() => {
+    setUsernameInput(currentUser?.username || '');
+  }, [currentUser?.username]);
 
   useEffect(() => {
     apiFetch<{ settings: UserSettingsDTO }>('/api/v1/settings')
       .then((res) => setSettings(res.settings))
       .catch(() => undefined);
   }, []);
+
+  const handleSaveUsername = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = usernameInput.trim().replace(/^@+/, '').toLowerCase();
+    if (!cleaned || savingUsername) return;
+    if (cleaned === currentUser?.username) {
+      showToast('That is already your current username.', 'info');
+      return;
+    }
+    setSavingUsername(true);
+    try {
+      const res = await apiFetch<{ profile: UserProfileDTO }>('/api/v1/profiles/me', {
+        method: 'PATCH',
+        body: JSON.stringify({ username: cleaned }),
+      });
+      setUsernameInput(res.profile.username);
+      await refreshUser();
+      showToast(`Username updated to @${res.profile.username}`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to update username.', 'error');
+    } finally {
+      setSavingUsername(false);
+    }
+  };
 
   const updateSetting = async (patch: Partial<UserSettingsDTO>) => {
     if (!settings) return;
@@ -67,6 +98,55 @@ export function SettingsScreen() {
             </div>
             <ChevronRight className="w-4 h-4 text-[#706B80]" />
           </button>
+        )}
+
+        {/* Profile Settings — Editable Username */}
+        {currentUser && (
+          <section className="space-y-2">
+            <h2 className="text-[11px] font-semibold tracking-wider uppercase text-[#706B80]">
+              Profile Settings
+            </h2>
+            <form onSubmit={handleSaveUsername} className="npost-card rounded-2xl p-4 space-y-3">
+              <div>
+                <label htmlFor="settings-username" className="block text-sm font-medium text-white">
+                  Change Username
+                </label>
+                <p className="text-xs text-[#706B80] mt-0.5">
+                  3–24 characters using lowercase letters, numbers, or underscores.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <div className="relative flex-1 min-w-0">
+                  <AtSign className="w-4 h-4 text-[#706B80] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="settings-username"
+                    type="text"
+                    value={usernameInput}
+                    onChange={(e) =>
+                      setUsernameInput(e.target.value.replace(/[^a-zA-Z0-9_]/g, '').toLowerCase())
+                    }
+                    minLength={3}
+                    maxLength={24}
+                    required
+                    placeholder="your_username"
+                    className="w-full bg-[#12101C] border border-white/10 rounded-xl pl-9 pr-3 py-2.5 text-sm text-white font-mono-num focus:outline-none focus:border-[#B14AFF]"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={
+                    savingUsername ||
+                    usernameInput.trim().length < 3 ||
+                    usernameInput.trim().toLowerCase() === currentUser.username
+                  }
+                  className="px-4 py-2.5 rounded-xl npost-gradient disabled:opacity-40 text-xs font-semibold text-white inline-flex items-center gap-1.5 min-h-[42px] shrink-0"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  <span>{savingUsername ? 'Saving...' : 'Save'}</span>
+                </button>
+              </div>
+            </form>
+          </section>
         )}
 
         {/* Integrated Admin & Developer Console Entry (Only for authorized elevated roles) */}

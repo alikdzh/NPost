@@ -92,6 +92,7 @@ export interface PostDoc {
   mediaUrls: string[];
   replyPolicy: 'EVERYONE' | 'FOLLOWERS' | 'MENTIONED';
   quotedPostId: string | null;
+  isAnonymous?: boolean;
   viewsCount: number;
   moderationStatus: 'VISIBLE' | 'HIDDEN' | 'REMOVED';
   moderationReason: string | null;

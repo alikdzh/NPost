@@ -128,19 +128,23 @@ export function AdminDashboardView({ mode = 'dashboard' }: { mode?: 'dashboard' 
             </button>
           </div>
           <div className="divide-y divide-white/[0.06]">
-            {data.recentAudits.map((a) => (
-              <div key={a.id} className="px-5 py-3 flex items-center justify-between gap-3 text-xs">
-                <div className="min-w-0">
-                  <p className="text-white font-medium">
-                    @{a.actorUsername} ({a.actorRole}) · <span className="text-[#B14AFF]">{a.action}</span>
-                  </p>
-                  <p className="text-[#706B80] truncate">{a.reason}</p>
+            {data.recentAudits.length === 0 ? (
+              <p className="px-5 py-6 text-xs text-[#706B80]">No recent administrative actions yet.</p>
+            ) : (
+              data.recentAudits.map((a) => (
+                <div key={a.id} className="px-5 py-3 flex items-center justify-between gap-3 text-xs">
+                  <div className="min-w-0">
+                    <p className="text-white font-medium">
+                      @{a.actorUsername} ({a.actorRole}) · <span className="text-[#B14AFF]">{a.action}</span>
+                    </p>
+                    <p className="text-[#706B80] truncate">{a.reason}</p>
+                  </div>
+                  <span className="text-[#706B80] font-mono-num shrink-0">
+                    {new Date(a.created_at).toLocaleDateString()}
+                  </span>
                 </div>
-                <span className="text-[#706B80] font-mono-num shrink-0">
-                  {new Date(a.created_at).toLocaleDateString()}
-                </span>
-              </div>
-            ))}
+              ))
+            )}
           </div>
         </div>
       </div>

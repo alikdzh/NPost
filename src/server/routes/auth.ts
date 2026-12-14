@@ -268,7 +268,12 @@ router.post(
       token: session.token,
       expiresAt: session.expiresAt,
       user: profile,
-      permissions: rolePermDoc?.permissions ?? DEFAULT_ROLE_PERMISSIONS[userRow.role] ?? [],
+      permissions: Array.from(
+        new Set([
+          ...(DEFAULT_ROLE_PERMISSIONS[userRow.role] ?? []),
+          ...(rolePermDoc?.permissions ?? []),
+        ])
+      ),
       authMode: 'TELEGRAM_MINI_APP',
     });
   })
@@ -324,7 +329,12 @@ router.post(
       token: session.token,
       expiresAt: session.expiresAt,
       user: profile,
-      permissions: rolePermDoc?.permissions ?? DEFAULT_ROLE_PERMISSIONS[user.role] ?? [],
+      permissions: Array.from(
+        new Set([
+          ...(DEFAULT_ROLE_PERMISSIONS[user.role] ?? []),
+          ...(rolePermDoc?.permissions ?? []),
+        ])
+      ),
       authMode: 'PREVIEW_SESSION',
     });
   })
