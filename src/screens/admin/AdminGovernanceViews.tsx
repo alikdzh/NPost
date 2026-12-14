@@ -3,6 +3,7 @@ import { apiFetch } from '../../lib/api';
 import { useNPostStore } from '../../stores/useNPostStore';
 import type { PermissionKey, RoleName } from '../../shared/types';
 import { AdminShell } from './AdminShell';
+import { NPostSelect } from '../../components/ui/NPostSelect';
 
 export function AdminEconomyView({ mode = 'wallet' }: { mode?: 'gifts' | 'wallet' }) {
   const { showToast, permissions, currentUser } = useNPostStore();
@@ -10,7 +11,7 @@ export function AdminEconomyView({ mode = 'wallet' }: { mode?: 'gifts' | 'wallet
     gifts: { id: string; name: string; coin_price: number; category: string; enabled: number }[];
     transactions: { id: string; username: string; type: string; amount: number; title: string; created_at: string }[];
   } | null>(null);
-  const [adjustUserId, setAdjustUserId] = useState('u_nadia');
+  const [adjustUserId, setAdjustUserId] = useState('');
   const [adjustDelta, setAdjustDelta] = useState(100);
   const [adjustReason, setAdjustReason] = useState('');
 
@@ -57,7 +58,7 @@ export function AdminEconomyView({ mode = 'wallet' }: { mode?: 'gifts' | 'wallet
               <input
                 value={adjustUserId}
                 onChange={(e) => setAdjustUserId(e.target.value)}
-                placeholder="User ID (e.g. u_nadia)"
+                placeholder="User ID (e.g. u_...)"
                 required
                 className="bg-[#12101C] border border-white/10 rounded-xl px-3 py-2.5 text-white"
               />
@@ -178,15 +179,17 @@ export function AdminAnnouncementsView() {
             className="w-full bg-[#12101C] border border-white/10 rounded-xl px-3.5 py-2.5 text-sm text-white"
           />
           <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
-            <select
+            <NPostSelect
+              ariaLabel="Target audience"
               value={targetSegment}
-              onChange={(e) => setTargetSegment(e.target.value as 'ALL' | 'PREMIUM' | 'STAFF')}
-              className="bg-[#12101C] border border-white/10 rounded-xl px-3 py-2 text-white"
-            >
-              <option value="ALL">All Users</option>
-              <option value="PREMIUM">Premium Subscribers</option>
-              <option value="STAFF">NPost Staff Only</option>
-            </select>
+              onChange={(val) => setTargetSegment(val as 'ALL' | 'PREMIUM' | 'STAFF')}
+              align="left"
+              options={[
+                { value: 'ALL', label: 'All Users' },
+                { value: 'PREMIUM', label: 'Premium Subscribers' },
+                { value: 'STAFF', label: 'NPost Staff Only' },
+              ]}
+            />
             <label className="flex items-center gap-2 text-[#A5A0B5]">
               <input
                 type="checkbox"

@@ -2,7 +2,8 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
-  :root {
+  :root,
+  html {
     --npost-bg-primary: #09080F;
     --npost-bg-secondary: #12101C;
     --npost-bg-card: #181525;
@@ -13,16 +14,38 @@
     --npost-text-secondary: #A5A0B5;
     --npost-text-muted: #706B80;
     --npost-border: rgba(255, 255, 255, 0.08);
+    color-scheme: dark;
+    overflow-x: clip;
+    overflow-y: auto;
+    height: auto;
+    min-height: 100%;
+    -webkit-overflow-scrolling: touch;
   }
 
-  html,
   body {
     background-color: #09080F;
     color: #FFFFFF;
     font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif;
     letter-spacing: 0.005em;
     -webkit-tap-highlight-color: transparent;
-    overscroll-behavior-y: contain;
+    overflow-x: clip;
+    overflow-y: visible;
+    height: auto;
+    min-height: 100dvh;
+    touch-action: pan-y;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  select {
+    color-scheme: dark;
+    background-color: #251E3D;
+    color: #FFFFFF;
+  }
+
+  select option,
+  select optgroup {
+    background-color: #161224;
+    color: #FFFFFF;
   }
 
   h1, h2, h3, h4, .font-display {

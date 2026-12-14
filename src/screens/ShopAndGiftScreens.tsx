@@ -5,6 +5,7 @@ import { ApiError, apiFetch } from '../lib/api';
 import { useNPostStore } from '../stores/useNPostStore';
 import { AppShell } from '../components/layout/AppShell';
 import { RoleBadge, UserAvatar } from '../components/badges/RoleBadge';
+import { NPostSelect } from '../components/ui/NPostSelect';
 
 export function GiftGlyph({ icon, className = 'w-6 h-6' }: { icon: string; className?: string }) {
   if (icon === 'flame') return <Flame className={className} />;
@@ -167,18 +168,16 @@ export function SendGiftScreen({ initialRecipientId }: { initialRecipientId?: st
                   <p className="text-xs text-[#706B80]">@{selectedRecipient.username}</p>
                 </div>
               </div>
-              <select
+              <NPostSelect
                 id="gift-recipient"
+                ariaLabel="Gift recipient"
                 value={recipientId}
-                onChange={(e) => setRecipientId(e.target.value)}
-                className="bg-[#211B32] border border-white/10 rounded-xl px-2.5 py-1.5 text-xs text-white"
-              >
-                {people.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.displayName}
-                  </option>
-                ))}
-              </select>
+                onChange={(val) => setRecipientId(val)}
+                options={people.map((p) => ({
+                  value: p.id,
+                  label: p.displayName,
+                }))}
+              />
             </div>
           )}
         </div>

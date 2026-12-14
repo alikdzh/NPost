@@ -5,6 +5,7 @@ import { apiFetch } from '../lib/api';
 import { useNPostStore } from '../stores/useNPostStore';
 import { AppShell } from '../components/layout/AppShell';
 import { RoleBadge, UserAvatar } from '../components/badges/RoleBadge';
+import { NPostSelect } from '../components/ui/NPostSelect';
 
 export function SettingsScreen() {
   const {
@@ -14,6 +15,7 @@ export function SettingsScreen() {
     authMode,
     previewAccounts,
     switchPreviewAccount,
+    botUsername,
   } = useNPostStore();
   const [settings, setSettings] = useState<UserSettingsDTO | null>(null);
 
@@ -137,25 +139,27 @@ export function SettingsScreen() {
                   <p className="text-white font-medium">Profile Visibility</p>
                   <p className="text-xs text-[#706B80]">Who can view your streak showcase</p>
                 </div>
-                <select
-                  aria-label="Profile visibility"
+                <NPostSelect
+                  ariaLabel="Profile visibility"
                   value={settings.privacyProfileVisibility}
-                  onChange={(e) =>
+                  onChange={(val) =>
                     updateSetting({
-                      privacyProfileVisibility: e.target.value as 'PUBLIC' | 'FOLLOWERS_ONLY',
+                      privacyProfileVisibility: val as 'PUBLIC' | 'FOLLOWERS_ONLY',
                     })
                   }
-                  className="bg-[#211B32] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white"
-                >
-                  <option value="PUBLIC">Public</option>
-                  <option value="FOLLOWERS_ONLY">Followers only</option>
-                </select>
+                  options={[
+                    { value: 'PUBLIC', label: 'Public' },
+                    { value: 'FOLLOWERS_ONLY', label: 'Followers only' },
+                  ]}
+                />
               </div>
 
               <label className="px-4 py-3.5 flex items-center justify-between gap-3 cursor-pointer">
                 <div>
                   <p className="text-white font-medium">Telegram Bot Reminders</p>
-                  <p className="text-xs text-[#706B80]">Daily streak alerts via @NPostOfficialBot</p>
+                  <p className="text-xs text-[#706B80]">
+                    {botUsername ? `Daily streak alerts via @${botUsername}` : 'Daily streak alerts via Telegram Bot'}
+                  </p>
                 </div>
                 <input
                   type="checkbox"
@@ -170,15 +174,15 @@ export function SettingsScreen() {
                   <p className="text-white font-medium">Language</p>
                   <p className="text-xs text-[#706B80]">Interface display language</p>
                 </div>
-                <select
-                  aria-label="Language"
+                <NPostSelect
+                  ariaLabel="Language"
                   value={settings.language}
-                  onChange={(e) => updateSetting({ language: e.target.value as 'en' | 'id' })}
-                  className="bg-[#211B32] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white"
-                >
-                  <option value="en">English</option>
-                  <option value="id">Bahasa Indonesia</option>
-                </select>
+                  onChange={(val) => updateSetting({ language: val as 'en' | 'id' })}
+                  options={[
+                    { value: 'en', label: 'English' },
+                    { value: 'id', label: 'Bahasa Indonesia' },
+                  ]}
+                />
               </div>
             </div>
           </section>
@@ -191,18 +195,18 @@ export function SettingsScreen() {
               Preview Account & Role
             </h2>
             <div className="npost-card rounded-2xl p-4">
-              <select
-                aria-label="Switch preview account"
-                value={currentUser?.username || 'nadiaanindya'}
-                onChange={(e) => switchPreviewAccount(e.target.value)}
-                className="w-full bg-[#12101C] border border-white/10 rounded-xl px-3 py-2.5 text-xs text-white"
-              >
-                {previewAccounts.map((acc) => (
-                  <option key={acc.id} value={acc.username}>
-                    {acc.displayName} (@{acc.username}) · {acc.role}
-                  </option>
-                ))}
-              </select>
+              <NPostSelect
+                ariaLabel="Switch preview account"
+                value={currentUser?.username || ''}
+                onChange={(val) => switchPreviewAccount(val)}
+                className="w-full"
+                buttonClassName="w-full"
+                align="left"
+                options={previewAccounts.map((acc) => ({
+                  value: acc.username,
+                  label: `${acc.displayName} (@${acc.username}) · ${acc.role}`,
+                }))}
+              />
             </div>
           </section>
         )}

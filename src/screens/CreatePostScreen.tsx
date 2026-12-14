@@ -5,6 +5,7 @@ import { apiFetch } from '../lib/api';
 import { useNPostStore } from '../stores/useNPostStore';
 import { AppShell } from '../components/layout/AppShell';
 import { RoleBadge, UserAvatar } from '../components/badges/RoleBadge';
+import { NPostSelect } from '../components/ui/NPostSelect';
 
 export function CreatePostScreen() {
   const { currentUser, openModal, showToast } = useNPostStore();
@@ -79,18 +80,20 @@ export function CreatePostScreen() {
                   </span>
                   <RoleBadge role={currentUser.role} />
                 </div>
-                <select
-                  aria-label="Who can reply"
+                <NPostSelect
+                  ariaLabel="Who can reply"
                   value={replyPolicy}
-                  onChange={(e) =>
-                    setReplyPolicy(e.target.value as 'EVERYONE' | 'FOLLOWERS' | 'MENTIONED')
+                  onChange={(val) =>
+                    setReplyPolicy(val as 'EVERYONE' | 'FOLLOWERS' | 'MENTIONED')
                   }
-                  className="mt-1 bg-[#181525] border border-white/10 rounded-lg px-2 py-0.5 text-xs text-[#A5A0B5] focus:outline-none focus:border-[#B14AFF]"
-                >
-                  <option value="EVERYONE">Everyone can reply</option>
-                  <option value="FOLLOWERS">Followers only</option>
-                  <option value="MENTIONED">Mentioned only</option>
-                </select>
+                  align="left"
+                  buttonClassName="mt-1 py-1 px-2.5"
+                  options={[
+                    { value: 'EVERYONE', label: 'Everyone can reply' },
+                    { value: 'FOLLOWERS', label: 'Followers only' },
+                    { value: 'MENTIONED', label: 'Mentioned only' },
+                  ]}
+                />
               </div>
             </div>
           </div>

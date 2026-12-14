@@ -10,7 +10,8 @@ import {
   resolveTelegramLoginAvatarUpdate,
 } from '../core/mediaValidation';
 import { asyncHandler, createSessionForUser, rateLimit, requireAuth } from '../middleware/auth';
-import type { RoleName } from '../../shared/types';
+import { DEFAULT_ROLE_PERMISSIONS, resolveEnvAssignedRole } from '../core/rbac';
+import { ROLE_HIERARCHY, type RoleName } from '../../shared/types';
 
 const router = Router();
 
@@ -135,6 +136,15 @@ router.post(
         incomingPhotoUrl = `/api/v1/media/${mediaId}`;
       }
 
+      const envRole = resolveEnvAssignedRole(tgId);
+      const assignedRole: RoleName = envRole ?? 'USER';
+      const categoryLabel =
+        assignedRole === 'DEVELOPER'
+          ? 'Platform Lead'
+          : assignedRole === 'ADMIN'
+            ? 'Administrator'
+            : 'Member';
+
       const newUserDoc = {
         _id: newId,
         telegramId: tgId,
@@ -148,10 +158,10 @@ router.post(
         coverMimeType: null,
         coverGradient: 'from-[#2A154B] via-[#1B1230] to-[#09080F]',
         bio: '',
-        categoryLabel: 'Member',
+        categoryLabel,
         telegramVerified: Boolean(tgUser.is_premium),
         telegramConnected: true,
-        role: 'USER' as RoleName,
+        role: assignedRole,
         status: 'ACTIVE' as const,
         timezone: parsed.data.timezone || 'UTC',
         followersSeed: 0,
@@ -224,10 +234,23 @@ router.post(
         incomingTelegramPhotoUrl: incomingPhotoUrl,
       });
 
+      const envRole = resolveEnvAssignedRole(tgId);
+      const nextRole: RoleName =
+        envRole && ROLE_HIERARCHY[envRole] > ROLE_HIERARCHY[userRow.role]
+          ? envRole
+          : userRow.role;
+
       await db.users.updateOne(
         { _id: userRow._id },
-        { $set: { telegramPhotoUrl: nextTelegramPhotoUrl, avatarUrl: nextAvatarUrl } }
+        {
+          $set: {
+            telegramPhotoUrl: nextTelegramPhotoUrl,
+            avatarUrl: nextAvatarUrl,
+            role: nextRole,
+          },
+        }
       );
+      userRow = { ...userRow, role: nextRole };
     }
 
     if (userRow.status === 'BANNED') {
@@ -245,14 +268,14 @@ router.post(
       token: session.token,
       expiresAt: session.expiresAt,
       user: profile,
-      permissions: rolePermDoc?.permissions ?? [],
+      permissions: rolePermDoc?.permissions ?? DEFAULT_ROLE_PERMISSIONS[userRow.role] ?? [],
       authMode: 'TELEGRAM_MINI_APP',
     });
   })
 );
 
 const previewAuthSchema = z.object({
-  username: z.string().min(2).max(40).default('nadiaanindya'),
+  username: z.string().min(2).max(40),
 });
 
 /**
@@ -275,7 +298,7 @@ router.post(
     }
 
     const db = await getCollections();
-    const user = await db.users.findOne({ username: parsed.data.username });
+    let user = await db.users.findOne({ username: parsed.data.username });
     if (!user) {
       res.status(404).json({ error: 'Account not found.' });
       return;
@@ -283,6 +306,12 @@ router.post(
     if (user.status === 'BANNED') {
       res.status(403).json({ error: 'This account is banned.' });
       return;
+    }
+
+    const envRole = resolveEnvAssignedRole(user.telegramId);
+    if (envRole && ROLE_HIERARCHY[envRole] > ROLE_HIERARCHY[user.role]) {
+      await db.users.updateOne({ _id: user._id }, { $set: { role: envRole } });
+      user = { ...user, role: envRole };
     }
 
     const session = await createSessionForUser(user._id, 'PREVIEW_SESSION');
@@ -295,7 +324,7 @@ router.post(
       token: session.token,
       expiresAt: session.expiresAt,
       user: profile,
-      permissions: rolePermDoc?.permissions ?? [],
+      permissions: rolePermDoc?.permissions ?? DEFAULT_ROLE_PERMISSIONS[user.role] ?? [],
       authMode: 'PREVIEW_SESSION',
     });
   })
@@ -317,7 +346,7 @@ router.get(
     const botUsername =
       (process.env.TELEGRAM_BOT_USERNAME || '').trim().replace(/^@/, '') ||
       botSetting?.value ||
-      'NPostOfficialBot';
+      '';
 
     if (process.env.ALLOW_PREVIEW_AUTH === 'false') {
       res.json({ accounts: [], previewEnabled: false, botUsername });

@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { useNPostStore } from '../../stores/useNPostStore';
 import { RoleBadge, UserAvatar } from '../badges/RoleBadge';
+import { NPostSelect } from '../ui/NPostSelect';
 
 interface AppShellProps {
   title?: string;
@@ -54,10 +55,10 @@ export function AppShell({ title, showBack = false, children }: AppShellProps) {
   };
 
   return (
-    <div className="min-h-screen bg-[#09080F] text-white flex justify-center">
+    <div className="min-h-dvh bg-[#09080F] text-white flex justify-center">
       <div className="w-full max-w-7xl flex">
         {/* Desktop Left Navigation Rail */}
-        <aside className="hidden lg:flex flex-col w-64 shrink-0 border-r border-white/[0.08] px-4 py-5 sticky top-0 h-screen justify-between bg-[#09080F]">
+        <aside className="hidden lg:flex flex-col w-64 shrink-0 border-r border-white/[0.08] px-4 py-5 sticky top-0 h-dvh overflow-y-auto justify-between gap-4 bg-[#09080F]">
           <div className="space-y-6">
             <div className="flex items-center justify-between px-2">
               <button
@@ -204,7 +205,7 @@ export function AppShell({ title, showBack = false, children }: AppShellProps) {
         </aside>
 
         {/* Center App Column */}
-        <div className="flex-1 min-w-0 flex flex-col min-h-screen border-r border-white/[0.08]">
+        <div className="flex-1 min-w-0 flex flex-col min-h-dvh border-r border-white/[0.08]">
           {/* Sticky Compact Header */}
           <header className="sticky top-0 z-30 h-14 px-4 bg-[#09080F]/90 backdrop-blur-md border-b border-white/[0.08] flex items-center justify-between gap-3">
             <div className="flex items-center gap-2 min-w-0">
@@ -304,7 +305,7 @@ export function AppShell({ title, showBack = false, children }: AppShellProps) {
         </div>
 
         {/* Desktop Right Context Rail */}
-        <aside className="hidden xl:flex flex-col w-80 shrink-0 px-5 py-5 gap-5 sticky top-0 h-screen overflow-y-auto">
+        <aside className="hidden xl:flex flex-col w-80 shrink-0 px-5 py-5 gap-5 sticky top-0 h-dvh overflow-y-auto">
           {currentUser && (
             <div className="npost-card rounded-2xl p-4 space-y-3">
               <div className="flex items-center justify-between">
@@ -376,18 +377,19 @@ export function AppShell({ title, showBack = false, children }: AppShellProps) {
               >
                 Preview Account & Role
               </label>
-              <select
+              <NPostSelect
                 id="preview-account-select"
-                value={currentUser?.username || 'nadiaanindya'}
-                onChange={(e) => switchPreviewAccount(e.target.value)}
-                className="w-full rounded-xl bg-[#12101C] border border-white/10 px-3 py-2 text-xs text-white focus:outline-none focus:border-[#B14AFF]"
-              >
-                {previewAccounts.map((acc) => (
-                  <option key={acc.id} value={acc.username}>
-                    {acc.displayName} · {acc.role}
-                  </option>
-                ))}
-              </select>
+                ariaLabel="Preview Account and Role"
+                value={currentUser?.username || ''}
+                onChange={(val) => switchPreviewAccount(val)}
+                className="w-full"
+                buttonClassName="w-full"
+                align="left"
+                options={previewAccounts.map((acc) => ({
+                  value: acc.username,
+                  label: `${acc.displayName} · ${acc.role}`,
+                }))}
+              />
               <p className="text-[11px] text-[#706B80] leading-relaxed">
                 Test regular user, Support, Moderator, Admin, and Developer permissions in one app.
               </p>

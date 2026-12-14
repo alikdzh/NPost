@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import { getCollections } from '../db/database';
-import { hasPermission } from '../core/rbac';
+import { DEFAULT_ROLE_PERMISSIONS, hasPermission, resolveEnvAssignedRole } from '../core/rbac';
 import { signSessionToken, verifySessionToken } from '../core/telegramAuth';
-import { PermissionKey, RoleName } from '../../shared/types';
+import { PermissionKey, ROLE_HIERARCHY, RoleName } from '../../shared/types';
 
 // Derive a deterministic HMAC secret across serverless instances if SESSION_SECRET is unset
 function resolveSessionSecret(): string {
@@ -93,14 +93,22 @@ export async function resolveAuthFromHeader(
   const user = await db.users.findOne({ _id: payload.uid });
   if (!user) return null;
 
+  const envRole = resolveEnvAssignedRole(user.telegramId);
+  const effectiveRole: RoleName =
+    envRole && ROLE_HIERARCHY[envRole] > ROLE_HIERARCHY[user.role] ? envRole : user.role;
+
+  if (effectiveRole !== user.role) {
+    await db.users.updateOne({ _id: user._id }, { $set: { role: effectiveRole } });
+  }
+
   const [rolePermDoc, customPermDoc] = await Promise.all([
-    db.role_permissions.findOne({ _id: user.role }),
+    db.role_permissions.findOne({ _id: effectiveRole }),
     db.user_custom_permissions.findOne({ _id: user._id }),
   ]);
 
   const mergedPerms = Array.from(
     new Set<PermissionKey>([
-      ...(rolePermDoc?.permissions ?? []),
+      ...(rolePermDoc?.permissions ?? DEFAULT_ROLE_PERMISSIONS[effectiveRole] ?? []),
       ...(customPermDoc?.permissions ?? []),
     ])
   );
@@ -110,7 +118,7 @@ export async function resolveAuthFromHeader(
     userId: user._id,
     username: user.username,
     displayName: user.displayName,
-    role: user.role,
+    role: effectiveRole,
     permissions: mergedPerms,
     timezone: user.timezone || 'UTC',
     status: user.status,

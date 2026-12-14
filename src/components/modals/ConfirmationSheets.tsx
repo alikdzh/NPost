@@ -31,7 +31,7 @@ export function ConfirmationSheets() {
           role="dialog"
           aria-modal="true"
         >
-          <div className="w-full sm:max-w-sm bg-[#12101C] border-t sm:border border-white/10 rounded-t-3xl sm:rounded-3xl p-6 text-center shadow-2xl">
+          <div className="w-full sm:max-w-sm max-h-[90dvh] overflow-y-auto bg-[#12101C] border-t sm:border border-white/10 rounded-t-3xl sm:rounded-3xl p-6 text-center shadow-2xl">
             <div className="w-10 h-1 bg-white/15 rounded-full mx-auto mb-5 sm:hidden" />
 
             <div className="w-12 h-12 rounded-2xl mx-auto mb-4 flex items-center justify-center bg-[#211B32] border border-white/10">

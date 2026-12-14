@@ -39,6 +39,52 @@ export function isElevatedRole(role: RoleName): boolean {
   return role !== 'USER';
 }
 
+export function parseTelegramIdAllowlist(raw?: string): Set<string> {
+  if (!raw) return new Set();
+  const cleaned = raw.trim().replace(/^["']|["']$/g, '');
+  if (!cleaned) return new Set();
+  const ids = new Set<string>();
+  for (const part of cleaned.split(/[\s,;]+/)) {
+    const token = part.trim();
+    if (/^\d{1,20}$/.test(token)) {
+      ids.add(token);
+    }
+  }
+  return ids;
+}
+
+export function resolveEnvAssignedRole(
+  telegramId: string | number | null | undefined,
+  env: NodeJS.ProcessEnv = process.env
+): RoleName | null {
+  if (telegramId === null || telegramId === undefined) return null;
+  const normalizedId = String(telegramId).trim();
+  if (!/^\d{1,20}$/.test(normalizedId)) return null;
+
+  const developerIds = parseTelegramIdAllowlist(
+    env.DEVELOPER_TELEGRAM_IDS || env.TELEGRAM_DEVELOPER_IDS
+  );
+  if (developerIds.has(normalizedId)) {
+    return 'DEVELOPER';
+  }
+
+  const adminIds = parseTelegramIdAllowlist(
+    env.ADMIN_TELEGRAM_IDS || env.TELEGRAM_ADMIN_IDS || env.ADMIN_IDS
+  );
+  if (adminIds.has(normalizedId)) {
+    return 'ADMIN';
+  }
+
+  return null;
+}
+
+export function isEnvElevatedAdmin(
+  telegramId: string | number | null | undefined,
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  return resolveEnvAssignedRole(telegramId, env) !== null;
+}
+
 export function hasPermission(
   role: RoleName,
   customPermissions: PermissionKey[] | null | undefined,

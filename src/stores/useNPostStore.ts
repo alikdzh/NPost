@@ -62,7 +62,7 @@ export const useNPostStore = create<NPostState>((set, get) => ({
   isBooting: true,
   authError: null,
   previewDisabled: false,
-  botUsername: 'NPostOfficialBot',
+  botUsername: '',
   route: normalizeInitialRoute(),
   history: ['/home'],
   unreadNotifications: 0,
@@ -75,6 +75,9 @@ export const useNPostStore = create<NPostState>((set, get) => ({
       const tg = getTelegramWebApp();
       tg?.ready?.();
       tg?.expand?.();
+      if (tg?.isVersionAtLeast?.('7.7')) {
+        tg.disableVerticalSwipes?.();
+      }
 
       const previewRes = await apiFetch<{
         accounts: PreviewAccountOption[];
@@ -83,10 +86,10 @@ export const useNPostStore = create<NPostState>((set, get) => ({
       }>('/api/v1/auth/preview-accounts').catch(() => ({
         accounts: [] as PreviewAccountOption[],
         previewEnabled: true,
-        botUsername: 'NPostOfficialBot',
+        botUsername: '',
       }));
 
-      const botUsername = previewRes.botUsername || 'NPostOfficialBot';
+      const botUsername = previewRes.botUsername || '';
       const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
       let sessionData: {
         token: string;
@@ -101,18 +104,19 @@ export const useNPostStore = create<NPostState>((set, get) => ({
           method: 'POST',
           body: JSON.stringify({ initData, timezone: tz }),
         });
-      } else if (previewRes.previewEnabled === false) {
+      } else if (previewRes.previewEnabled === false || (previewRes.accounts ?? []).length === 0) {
+        const handleLabel = botUsername ? `@${botUsername}` : 'your Telegram bot';
         set({
           isBooting: false,
           previewDisabled: true,
           botUsername,
-          authError: `Open NPost from @${botUsername} inside Telegram to sign in. Browser preview login is currently disabled (ALLOW_PREVIEW_AUTH=false).`,
+          authError: `Open NPost from ${handleLabel} inside Telegram to sign in.`,
         });
         return;
       } else {
         sessionData = await apiFetch('/api/v1/auth/preview', {
           method: 'POST',
-          body: JSON.stringify({ username: 'nadiaanindya' }),
+          body: JSON.stringify({ username: previewRes.accounts[0].username }),
         });
       }
 
@@ -185,6 +189,7 @@ export const useNPostStore = create<NPostState>((set, get) => ({
     const { route, history } = get();
     if (route === clean) return;
     window.history.pushState({}, '', clean);
+    window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
     set({ route: clean, history: [...history.slice(-20), clean] });
   },
 
@@ -194,9 +199,11 @@ export const useNPostStore = create<NPostState>((set, get) => ({
       const nextHistory = history.slice(0, -1);
       const target = nextHistory[nextHistory.length - 1] || '/home';
       window.history.pushState({}, '', target);
+      window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
       set({ route: target, history: nextHistory });
     } else {
       window.history.pushState({}, '', '/home');
+      window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
       set({ route: '/home', history: ['/home'] });
     }
   },

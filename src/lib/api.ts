@@ -59,8 +59,10 @@ export async function apiFetch<T = unknown>(
 export interface TelegramWebAppInterface {
   initData?: string;
   initDataUnsafe?: { user?: { id?: number; username?: string; first_name?: string } };
+  isVersionAtLeast?: (version: string) => boolean;
   ready?: () => void;
   expand?: () => void;
+  disableVerticalSwipes?: () => void;
   openInvoice?: (url: string, cb?: (status: string) => void) => void;
   themeParams?: Record<string, string>;
 }

@@ -102,7 +102,7 @@ export default function App() {
             {previewDisabled ? 'Open in Telegram Mini App' : 'Session Verification Failed'}
           </h1>
           <p className="text-xs text-[#A5A0B5] leading-relaxed">{authError}</p>
-          {previewDisabled && (
+          {previewDisabled && botUsername && (
             <a
               href={`https://t.me/${botUsername}`}
               target="_blank"

@@ -4,6 +4,7 @@ import { useNPostStore } from '../../stores/useNPostStore';
 import { RoleBadge } from '../../components/badges/RoleBadge';
 import type { RoleName } from '../../shared/types';
 import { AdminShell } from './AdminShell';
+import { NPostSelect } from '../../components/ui/NPostSelect';
 
 export function AdminUsersView() {
   const { currentUser, showToast } = useNPostStore();
@@ -99,20 +100,21 @@ export function AdminUsersView() {
                     <div className="flex items-center gap-2">
                       <RoleBadge role={u.role} />
                       {(currentUser?.role === 'DEVELOPER' || currentUser?.role === 'ADMIN') && (
-                        <select
-                          aria-label={`Change role for ${u.username}`}
+                        <NPostSelect
+                          ariaLabel={`Change role for ${u.username}`}
                           value={u.role}
-                          onChange={(e) => updateRole(u.id, e.target.value as RoleName)}
-                          className="bg-[#12101C] border border-white/10 rounded-lg px-2 py-1 text-[11px] text-white"
-                        >
-                          <option value="USER">USER</option>
-                          <option value="SUPPORT">SUPPORT</option>
-                          <option value="MODERATOR">MODERATOR</option>
-                          <option value="ADMIN">ADMIN</option>
-                          {currentUser?.role === 'DEVELOPER' && (
-                            <option value="DEVELOPER">DEVELOPER</option>
-                          )}
-                        </select>
+                          onChange={(val) => updateRole(u.id, val as RoleName)}
+                          buttonClassName="px-2 py-1 text-[11px]"
+                          options={[
+                            { value: 'USER', label: 'USER' },
+                            { value: 'SUPPORT', label: 'SUPPORT' },
+                            { value: 'MODERATOR', label: 'MODERATOR' },
+                            { value: 'ADMIN', label: 'ADMIN' },
+                            ...(currentUser?.role === 'DEVELOPER'
+                              ? [{ value: 'DEVELOPER' as RoleName, label: 'DEVELOPER' }]
+                              : []),
+                          ]}
+                        />
                       )}
                     </div>
                   </td>

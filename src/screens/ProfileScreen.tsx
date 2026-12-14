@@ -12,7 +12,7 @@ type ProfileTab = 'posts' | 'replies' | 'media' | 'likes' | 'achievements';
 
 export function ProfileScreen({ username }: { username?: string }) {
   const { currentUser, navigate, refreshUser, showToast } = useNPostStore();
-  const targetHandle = username || currentUser?.username || 'nadiaanindya';
+  const targetHandle = username || currentUser?.username || '';
   const [profile, setProfile] = useState<UserProfileDTO | null>(null);
   const [posts, setPosts] = useState<PostDTO[]>([]);
   const [likedPosts, setLikedPosts] = useState<PostDTO[]>([]);
@@ -34,6 +34,11 @@ export function ProfileScreen({ username }: { username?: string }) {
   const coverInputRef = useRef<HTMLInputElement>(null);
 
   const loadProfile = useCallback(async () => {
+    if (!targetHandle) {
+      setLoading(false);
+      setProfile(null);
+      return;
+    }
     setLoading(true);
     try {
       const res = await apiFetch<{

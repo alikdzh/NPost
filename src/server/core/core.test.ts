@@ -1,7 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { canAssignRole, hasPermission } from './rbac';
+import {
+  canAssignRole,
+  hasPermission,
+  isEnvElevatedAdmin,
+  parseTelegramIdAllowlist,
+  resolveEnvAssignedRole,
+} from './rbac';
 import { signSessionToken, verifySessionToken, verifyTelegramInitData } from './telegramAuth';
 import {
   evaluateGroupCheckIn,
@@ -119,6 +125,27 @@ test('RBAC prevents privilege escalation and isolates DEVELOPER role control', (
     expectedDeveloperConfirmation: 'CONFIRM-DEV',
   });
   assert.equal(devGrantDev.allowed, true);
+});
+
+test('Env-based Telegram ID allowlist validates ADMIN and DEVELOPER roles safely', () => {
+  const parsed = parseTelegramIdAllowlist(' "123456789, invalid_id; 987654321\n555000111 123abc" ');
+  assert.deepEqual(Array.from(parsed), ['123456789', '987654321', '555000111']);
+
+  const env = {
+    ADMIN_TELEGRAM_IDS: '111222333, 444555666',
+    DEVELOPER_TELEGRAM_IDS: '999888777, 444555666',
+  } as unknown as NodeJS.ProcessEnv;
+
+  assert.equal(resolveEnvAssignedRole('111222333', env), 'ADMIN');
+  assert.equal(resolveEnvAssignedRole(999888777, env), 'DEVELOPER');
+  // DEVELOPER takes precedence if an ID is listed in both
+  assert.equal(resolveEnvAssignedRole('444555666', env), 'DEVELOPER');
+  assert.equal(resolveEnvAssignedRole('777000111', env), null);
+  assert.equal(resolveEnvAssignedRole('not-a-numeric-id', env), null);
+  assert.equal(resolveEnvAssignedRole(null, env), null);
+
+  assert.equal(isEnvElevatedAdmin('111222333', env), true);
+  assert.equal(isEnvElevatedAdmin('777000111', env), false);
 });
 
 test('Streak engine enforces idempotency, timezone day boundaries, and milestone rewards', () => {

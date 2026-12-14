@@ -6,7 +6,7 @@ import path from 'node:path';
 import { Binary } from 'mongodb';
 import { escapeMongoRegex, extractCaseConflictDbName, resolveMongoConfig } from './config';
 import { openSqliteCompatDatabase, SqliteCompatCollection } from './sqliteCompat';
-import { isDuplicateKeyError, seedIfEmpty, toNodeBuffer } from './database';
+import { isDuplicateKeyError, purgeAllUserAndDemoData, seedIfEmpty, toNodeBuffer } from './database';
 import type { NPostCollections } from './types';
 
 test('resolveMongoConfig reads MONGODB_URI and MONGODB_DB_NAME with safe defaults and placeholder detection', () => {
@@ -68,10 +68,10 @@ test('extractCaseConflictDbName parses existing database casing from MongoServer
 });
 
 test('escapeMongoRegex neutralizes regex metacharacters in search input', () => {
-  const escaped = escapeMongoRegex('nadia.*+?^${}()|[]\\');
+  const escaped = escapeMongoRegex('alice.*+?^${}()|[]\\');
   const re = new RegExp(escaped, 'i');
-  assert.equal(re.test('nadia.*+?^${}()|[]\\'), true);
-  assert.equal(re.test('nadia123'), false);
+  assert.equal(re.test('alice.*+?^${}()|[]\\'), true);
+  assert.equal(re.test('alice123'), false);
 });
 
 test('toNodeBuffer converts Buffer, Uint8Array, and MongoDB Binary cleanly', () => {
@@ -81,7 +81,7 @@ test('toNodeBuffer converts Buffer, Uint8Array, and MongoDB Binary cleanly', () 
   assert.deepEqual(toNodeBuffer(new Binary(sample)), sample);
 });
 
-test('SqliteCompatCollection handles CRUD, atomic $inc/$max, duplicate keys, binary blobs, and seedIfEmpty', async () => {
+test('SqliteCompatCollection handles CRUD, atomic $inc/$max, duplicate keys, clean public seedIfEmpty, and purgeAllUserAndDemoData', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'npost-mongo-test-'));
   const dbPath = path.join(tmpDir, 'test.db');
   const sqlite = openSqliteCompatDatabase(dbPath);
@@ -127,21 +127,61 @@ test('SqliteCompatCollection handles CRUD, atomic $inc/$max, duplicate keys, bin
     media_assets: col('media_assets'),
   };
 
+  // Clean public bootstrap seeds only system catalogs & settings (0 demo users/posts)
   await seedIfEmpty(collections);
-  assert.equal(await collections.users.countDocuments(), 8);
-  const nadia = await collections.users.findOne({ username: 'nadiaanindya' });
-  assert.equal(nadia?._id, 'u_nadia');
-  assert.equal(nadia?.role, 'ADMIN');
+  assert.equal(await collections.users.countDocuments(), 0);
+  assert.equal(await collections.posts.countDocuments(), 0);
+  assert.equal(await collections.role_permissions.countDocuments(), 5);
+  assert.equal(await collections.gifts.countDocuments(), 4);
+  assert.equal(await collections.achievements.countDocuments(), 6);
+  assert.equal(await collections.platform_settings.countDocuments(), 4);
+
+  const nowIso = new Date().toISOString();
+  await collections.users.insertOne({
+    _id: 'u_pub_1',
+    telegramId: '100001',
+    username: 'publicuser',
+    displayName: 'Public User',
+    avatarInitials: 'P',
+    avatarColor: 'from-[#8B35F5] to-[#B14AFF]',
+    avatarUrl: null,
+    telegramPhotoUrl: null,
+    coverUrl: null,
+    coverMimeType: null,
+    coverGradient: 'from-[#2A154B] via-[#1B1230] to-[#09080F]',
+    bio: '',
+    categoryLabel: 'Member',
+    telegramVerified: false,
+    telegramConnected: true,
+    role: 'USER',
+    status: 'ACTIVE',
+    timezone: 'UTC',
+    followersSeed: 0,
+    followingSeed: 0,
+    currentStreakDays: 0,
+    totalStreakDays: 0,
+    longestStreakDays: 0,
+    createdAt: nowIso,
+  });
+
+  await collections.wallets.insertOne({
+    _id: 'u_pub_1',
+    userId: 'u_pub_1',
+    balance: 250,
+    totalEarned: 250,
+    totalSpent: 0,
+    updatedAt: nowIso,
+  });
 
   // Conditional $gte debit + $inc
   const okDebit = await collections.wallets.updateOne(
-    { _id: 'u_nadia', balance: { $gte: 100 } },
+    { _id: 'u_pub_1', balance: { $gte: 100 } },
     { $inc: { balance: -100, totalSpent: 100 } }
   );
   assert.equal(okDebit.modifiedCount, 1);
 
   const overDebit = await collections.wallets.updateOne(
-    { _id: 'u_nadia', balance: { $gte: 999_999 } },
+    { _id: 'u_pub_1', balance: { $gte: 999_999 } },
     { $inc: { balance: -999_999 } }
   );
   assert.equal(overDebit.modifiedCount, 0);
@@ -151,9 +191,9 @@ test('SqliteCompatCollection handles CRUD, atomic $inc/$max, duplicate keys, bin
     _id: 'dup_key_test',
     streakType: 'FRIEND',
     streakId: 'fs_1',
-    userId: 'u_nadia',
+    userId: 'u_pub_1',
     dayKey: '2026-12-13',
-    createdAt: new Date().toISOString(),
+    createdAt: nowIso,
   });
 
   let dupCaught = false;
@@ -162,9 +202,9 @@ test('SqliteCompatCollection handles CRUD, atomic $inc/$max, duplicate keys, bin
       _id: 'dup_key_test',
       streakType: 'FRIEND',
       streakId: 'fs_1',
-      userId: 'u_nadia',
+      userId: 'u_pub_1',
       dayKey: '2026-12-13',
-      createdAt: new Date().toISOString(),
+      createdAt: nowIso,
     });
   } catch (err) {
     dupCaught = isDuplicateKeyError(err);
@@ -175,15 +215,26 @@ test('SqliteCompatCollection handles CRUD, atomic $inc/$max, duplicate keys, bin
   const payload = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
   await collections.media_assets.insertOne({
     _id: 'med_test_1',
-    userId: 'u_nadia',
+    userId: 'u_pub_1',
     kind: 'avatar',
     mimeType: 'image/png',
     data: payload,
     byteSize: payload.length,
-    createdAt: new Date().toISOString(),
+    createdAt: nowIso,
   });
   const storedMedia = await collections.media_assets.findOne({ _id: 'med_test_1' });
   assert.deepEqual(toNodeBuffer(storedMedia?.data), payload);
+
+  // Purge wipes all user/demo data and restores system catalogs cleanly
+  await purgeAllUserAndDemoData(collections);
+  assert.equal(await collections.users.countDocuments(), 0);
+  assert.equal(await collections.wallets.countDocuments(), 0);
+  assert.equal(await collections.streak_checkins.countDocuments(), 0);
+  assert.equal(await collections.media_assets.countDocuments(), 0);
+  assert.equal(await collections.role_permissions.countDocuments(), 5);
+  assert.equal(await collections.gifts.countDocuments(), 4);
+  assert.equal(await collections.achievements.countDocuments(), 6);
+  assert.equal(await collections.platform_settings.countDocuments(), 4);
 
   sqlite.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });

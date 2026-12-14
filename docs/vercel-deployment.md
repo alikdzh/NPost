@@ -31,10 +31,14 @@ Configure these in **Vercel Dashboard -> Project -> Settings -> Environment Vari
 | `MONGODB_DB_NAME` | Yes | Database name inside your Atlas cluster, e.g. `npost` (keeps NPost isolated from any other bots on the same cluster). |
 | `APP_URL` | Yes | Your Vercel HTTPS URL, e.g. `https://npost-app.vercel.app` (no trailing slash). |
 | `TELEGRAM_BOT_TOKEN` | Yes | Bot API token from `@BotFather`. |
-| `TELEGRAM_BOT_USERNAME` | Yes | Bot username without `@`, e.g. `NPostOfficialBot`. |
+| `TELEGRAM_BOT_USERNAME` | Yes | Bot username without `@`, e.g. `your_npost_bot`. |
 | `TELEGRAM_WEBHOOK_SECRET` | Yes | Random 32+ hex string (`openssl rand -hex 32`) matching `secret_token` in `setWebhook`. |
 | `SESSION_SECRET` | Yes | Random 32+ hex string (`openssl rand -hex 32`) so signed Bearer tokens remain valid across serverless invocations. |
-| `ALLOW_PREVIEW_AUTH` | Production | Set to `false` in Production so only verified Telegram `initData` logins are accepted. Set `true` in Preview if testing in a normal browser. |
+| `ADMIN_TELEGRAM_IDS` | Recommended | Comma-separated numeric Telegram User IDs automatically granted `ADMIN` role on sign-in (find your numeric ID via `@userinfobot`). |
+| `DEVELOPER_TELEGRAM_IDS` | Optional | Comma-separated numeric Telegram User IDs automatically granted `DEVELOPER` role on sign-in (includes system & RBAC settings). |
+| `ALLOW_PREVIEW_AUTH` | Production | Set to `false` in Production so only verified Telegram `initData` logins are accepted. |
+
+> **Clean Public Startup**: On a fresh database, NPost initializes only system catalogs (roles, gifts, achievements, and default platform settings) with zero demo users or sample posts. Any user signing in via Telegram whose numeric Telegram ID matches `ADMIN_TELEGRAM_IDS` or `DEVELOPER_TELEGRAM_IDS` is automatically elevated and authorized on every request.
 
 ---
 
@@ -55,6 +59,8 @@ vercel env add MONGODB_DB_NAME production
 vercel env add TELEGRAM_BOT_TOKEN production
 vercel env add TELEGRAM_WEBHOOK_SECRET production
 vercel env add TELEGRAM_BOT_USERNAME production
+vercel env add ADMIN_TELEGRAM_IDS production
+vercel env add DEVELOPER_TELEGRAM_IDS production
 vercel env add SESSION_SECRET production
 vercel env add APP_URL production
 vercel env add ALLOW_PREVIEW_AUTH production

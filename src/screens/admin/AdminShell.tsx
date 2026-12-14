@@ -81,9 +81,9 @@ export function AdminShell({
   const visibleItems = ADMIN_NAV_ITEMS.filter((item) => canAccess(item.permission));
 
   return (
-    <div className="min-h-screen bg-[#09080F] text-white flex">
+    <div className="min-h-dvh bg-[#09080F] text-white flex">
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex flex-col w-64 shrink-0 border-r border-white/[0.08] bg-[#0D0B15] p-4 justify-between sticky top-0 h-screen">
+      <aside className="hidden lg:flex flex-col w-64 shrink-0 border-r border-white/[0.08] bg-[#0D0B15] p-4 justify-between sticky top-0 h-dvh">
         <div className="space-y-5 overflow-y-auto">
           <div className="flex items-center justify-between px-2">
             <span className="font-display text-lg font-bold text-white">

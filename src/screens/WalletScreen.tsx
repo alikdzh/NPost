@@ -170,7 +170,7 @@ export function WalletScreen() {
           aria-modal="true"
           className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
         >
-          <div className="w-full sm:max-w-md bg-[#12101C] border border-white/10 rounded-t-3xl sm:rounded-3xl p-6 space-y-4">
+          <div className="w-full sm:max-w-md max-h-[90dvh] overflow-y-auto bg-[#12101C] border border-white/10 rounded-t-3xl sm:rounded-3xl p-6 space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="font-display text-base font-bold text-white">Top up NPost Coins</h3>
               <button

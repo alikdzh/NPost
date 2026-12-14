@@ -171,7 +171,10 @@ router.get(
     res.json({
       botConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN),
       webhookSecretConfigured: Boolean(process.env.TELEGRAM_WEBHOOK_SECRET),
-      botUsername: botSetting?.value || 'NPostOfficialBot',
+      botUsername:
+        (process.env.TELEGRAM_BOT_USERNAME || '').trim().replace(/^@/, '') ||
+        botSetting?.value ||
+        '',
       webhookUrl: `${process.env.APP_URL || ''}/api/v1/telegram/webhook`,
       recentEvents: events.map((e) => ({
         updateId: e.updateId,
