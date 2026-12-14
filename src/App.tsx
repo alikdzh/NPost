@@ -52,19 +52,27 @@ export default function App() {
 
   useEffect(() => {
     if (isBooting) return;
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
-    ws.onmessage = (evt) => {
-      try {
-        const msg = JSON.parse(evt.data) as { type: string };
-        if (msg.type === 'NOTIFICATION_NEW') {
-          setUnreadNotifications(useNPostStore.getState().unreadNotifications + 1);
+    let ws: WebSocket | null = null;
+    try {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+      ws.onmessage = (evt) => {
+        try {
+          const msg = JSON.parse(evt.data) as { type: string };
+          if (msg.type === 'NOTIFICATION_NEW') {
+            setUnreadNotifications(useNPostStore.getState().unreadNotifications + 1);
+          }
+        } catch {
+          // Ignore malformed websocket frames
         }
-      } catch {
-        // Ignore malformed websocket frames
-      }
-    };
-    return () => ws.close();
+      };
+      ws.onerror = () => {
+        // Gracefully ignore when hosted on serverless runtimes without WebSocket upgrades
+      };
+    } catch {
+      // Ignore WebSocket initialization errors
+    }
+    return () => ws?.close();
   }, [isBooting, setUnreadNotifications]);
 
   if (isBooting) {

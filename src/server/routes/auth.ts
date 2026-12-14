@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
-import { getDb, withTransaction } from '../db/database';
+import { getCollections, toStorageBinary } from '../db/database';
 import { getFullUserProfile } from '../db/queries';
 import { verifyTelegramInitData } from '../core/telegramAuth';
 import {
@@ -9,7 +9,8 @@ import {
   parseAndValidateImageDataUrl,
   resolveTelegramLoginAvatarUpdate,
 } from '../core/mediaValidation';
-import { createSessionForUser, rateLimit, requireAuth } from '../middleware/auth';
+import { asyncHandler, createSessionForUser, rateLimit, requireAuth } from '../middleware/auth';
+import type { RoleName } from '../../shared/types';
 
 const router = Router();
 
@@ -62,158 +63,190 @@ async function fetchTelegramBotAvatarDataUrl(
   }
 }
 
-router.post('/telegram', rateLimit(30, 60_000), async (req, res) => {
-  const parsed = telegramAuthSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid Telegram auth payload.' });
-    return;
-  }
-
-  const botToken = process.env.TELEGRAM_BOT_TOKEN;
-  if (!botToken) {
-    res.status(503).json({
-      error: 'TELEGRAM_BOT_TOKEN is not configured on the server.',
-    });
-    return;
-  }
-
-  const verified = verifyTelegramInitData(parsed.data.initData, botToken);
-  if (!verified.valid || !verified.user) {
-    res.status(401).json({ error: verified.reason ?? 'Invalid Telegram signature.' });
-    return;
-  }
-
-  const tgUser = verified.user;
-  const tgId = String(tgUser.id);
-  const db = getDb();
-
-  let incomingPhotoUrl =
-    tgUser.photo_url && isAllowedProfileMediaUrl(tgUser.photo_url) ? tgUser.photo_url : null;
-
-  let userRow = db
-    .prepare('SELECT id, status, avatar_url, telegram_photo_url FROM users WHERE telegram_id = ?')
-    .get(tgId) as
-    | { id: string; status: string; avatar_url: string | null; telegram_photo_url: string | null }
-    | undefined;
-
-  if (!userRow) {
-    const newId = `u_${crypto.randomUUID().slice(0, 10)}`;
-    const baseUsername = (tgUser.username || `tg_${tgId}`).toLowerCase().replace(/[^a-z0-9_]/g, '');
-    const displayName = [tgUser.first_name, tgUser.last_name].filter(Boolean).join(' ');
-    const initials = displayName.slice(0, 1).toUpperCase() || 'N';
-
-    let botImage: { mimeType: string; buffer: Buffer } | null = null;
-    if (!incomingPhotoUrl) {
-      const botDataUrl = await fetchTelegramBotAvatarDataUrl(tgId, botToken);
-      if (botDataUrl) {
-        const parsedImg = parseAndValidateImageDataUrl(botDataUrl, 2 * 1024 * 1024);
-        if (parsedImg.ok) {
-          botImage = { mimeType: parsedImg.mimeType, buffer: parsedImg.buffer };
-        }
-      }
+router.post(
+  '/telegram',
+  rateLimit(30, 60_000),
+  asyncHandler(async (req, res) => {
+    const parsed = telegramAuthSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid Telegram auth payload.' });
+      return;
     }
 
-    withTransaction((tx) => {
-      tx.prepare(
-        `INSERT INTO users (
-          id, telegram_id, username, display_name, avatar_initials, avatar_color,
-          avatar_url, telegram_photo_url, telegram_verified, role, timezone
-        ) VALUES (?, ?, ?, ?, ?, 'from-[#8B35F5] to-[#B14AFF]', ?, ?, ?, 'USER', ?)`
-      ).run(
-        newId,
-        tgId,
-        baseUsername,
-        displayName,
-        initials,
-        incomingPhotoUrl,
-        incomingPhotoUrl,
-        tgUser.is_premium ? 1 : 0,
-        parsed.data.timezone || 'UTC'
-      );
+    const botToken = process.env.TELEGRAM_BOT_TOKEN;
+    if (!botToken) {
+      res.status(503).json({
+        error: 'TELEGRAM_BOT_TOKEN is not configured on the server.',
+      });
+      return;
+    }
+
+    const verified = verifyTelegramInitData(parsed.data.initData, botToken);
+    if (!verified.valid || !verified.user) {
+      res.status(401).json({ error: verified.reason ?? 'Invalid Telegram signature.' });
+      return;
+    }
+
+    const tgUser = verified.user;
+    const tgId = String(tgUser.id);
+    const db = await getCollections();
+
+    let incomingPhotoUrl =
+      tgUser.photo_url && isAllowedProfileMediaUrl(tgUser.photo_url) ? tgUser.photo_url : null;
+
+    let userRow = await db.users.findOne({ telegramId: tgId });
+
+    if (!userRow) {
+      const newId = `u_${crypto.randomUUID().slice(0, 10)}`;
+      let baseUsername = (tgUser.username || `tg_${tgId}`).toLowerCase().replace(/[^a-z0-9_]/g, '');
+      const existingUsername = await db.users.findOne({ username: baseUsername });
+      if (existingUsername) {
+        baseUsername = `${baseUsername}_${tgId.slice(-4)}`;
+      }
+      const displayName = [tgUser.first_name, tgUser.last_name].filter(Boolean).join(' ') || baseUsername;
+      const initials = displayName.slice(0, 1).toUpperCase() || 'N';
+      const nowIso = new Date().toISOString();
+
+      let botImage: { mimeType: string; buffer: Buffer } | null = null;
+      if (!incomingPhotoUrl) {
+        const botDataUrl = await fetchTelegramBotAvatarDataUrl(tgId, botToken);
+        if (botDataUrl) {
+          const parsedImg = parseAndValidateImageDataUrl(botDataUrl, 2 * 1024 * 1024);
+          if (parsedImg.ok) {
+            botImage = { mimeType: parsedImg.mimeType, buffer: parsedImg.buffer };
+          }
+        }
+      }
 
       if (botImage) {
         const mediaId = `med_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
-        tx.prepare(
-          'INSERT INTO media_assets (id, user_id, kind, mime_type, data, byte_size) VALUES (?, ?, ?, ?, ?, ?)'
-        ).run(mediaId, newId, 'telegram_avatar', botImage.mimeType, botImage.buffer, botImage.buffer.length);
-        const mediaUrl = `/api/v1/media/${mediaId}`;
-        tx.prepare('UPDATE users SET avatar_url = ?, telegram_photo_url = ? WHERE id = ?').run(
-          mediaUrl,
-          mediaUrl,
-          newId
-        );
-        incomingPhotoUrl = mediaUrl;
+        await db.media_assets.insertOne({
+          _id: mediaId,
+          userId: newId,
+          kind: 'telegram_avatar',
+          mimeType: botImage.mimeType,
+          data: toStorageBinary(botImage.buffer),
+          byteSize: botImage.buffer.length,
+          createdAt: nowIso,
+        });
+        incomingPhotoUrl = `/api/v1/media/${mediaId}`;
       }
 
-      tx.prepare('INSERT INTO wallets (user_id, balance, total_earned, total_spent) VALUES (?, 250, 250, 0)').run(
-        newId
-      );
-      tx.prepare(
-        `INSERT INTO wallet_transactions (id, user_id, type, amount, title, subtitle)
-         VALUES (?, ?, 'DAILY_CHECKIN', 250, 'Welcome to NPost', 'Account created')`
-      ).run(`wtx_${crypto.randomUUID().slice(0, 10)}`, newId);
-      tx.prepare('INSERT INTO user_settings (user_id) VALUES (?)').run(newId);
-    });
-    userRow = {
-      id: newId,
-      status: 'ACTIVE',
-      avatar_url: incomingPhotoUrl,
-      telegram_photo_url: incomingPhotoUrl,
-    };
-  } else {
-    if (!incomingPhotoUrl && !userRow.telegram_photo_url) {
-      const botDataUrl = await fetchTelegramBotAvatarDataUrl(tgId, botToken);
-      if (botDataUrl) {
-        const parsedImg = parseAndValidateImageDataUrl(botDataUrl, 2 * 1024 * 1024);
-        if (parsedImg.ok) {
-          const mediaId = `med_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
-          db.prepare(
-            'INSERT INTO media_assets (id, user_id, kind, mime_type, data, byte_size) VALUES (?, ?, ?, ?, ?, ?)'
-          ).run(
-            mediaId,
-            userRow.id,
-            'telegram_avatar',
-            parsedImg.mimeType,
-            parsedImg.buffer,
-            parsedImg.buffer.length
-          );
-          incomingPhotoUrl = `/api/v1/media/${mediaId}`;
+      const newUserDoc = {
+        _id: newId,
+        telegramId: tgId,
+        username: baseUsername,
+        displayName,
+        avatarInitials: initials,
+        avatarColor: 'from-[#8B35F5] to-[#B14AFF]',
+        avatarUrl: incomingPhotoUrl,
+        telegramPhotoUrl: incomingPhotoUrl,
+        coverUrl: null,
+        coverMimeType: null,
+        coverGradient: 'from-[#2A154B] via-[#1B1230] to-[#09080F]',
+        bio: '',
+        categoryLabel: 'Member',
+        telegramVerified: Boolean(tgUser.is_premium),
+        telegramConnected: true,
+        role: 'USER' as RoleName,
+        status: 'ACTIVE' as const,
+        timezone: parsed.data.timezone || 'UTC',
+        followersSeed: 0,
+        followingSeed: 0,
+        currentStreakDays: 0,
+        totalStreakDays: 0,
+        longestStreakDays: 0,
+        createdAt: nowIso,
+      };
+      await db.users.insertOne(newUserDoc);
+
+      await Promise.all([
+        db.wallets.insertOne({
+          _id: newId,
+          userId: newId,
+          balance: 250,
+          totalEarned: 250,
+          totalSpent: 0,
+          updatedAt: nowIso,
+        }),
+        db.wallet_transactions.insertOne({
+          _id: `wtx_${crypto.randomUUID().slice(0, 10)}`,
+          userId: newId,
+          type: 'DAILY_CHECKIN',
+          amount: 250,
+          title: 'Welcome to NPost',
+          subtitle: 'Account created',
+          createdAt: nowIso,
+        }),
+        db.user_settings.insertOne({
+          _id: newId,
+          userId: newId,
+          privacyProfileVisibility: 'PUBLIC',
+          showStreakOnProfile: true,
+          allowStreakInvites: true,
+          notificationsSocial: true,
+          notificationsStreaks: true,
+          notificationsGifts: true,
+          notificationsTelegramBot: true,
+          theme: 'OBSIDIAN_VIOLET',
+          language: 'en',
+        }),
+      ]);
+
+      userRow = newUserDoc;
+    } else {
+      if (!incomingPhotoUrl && !userRow.telegramPhotoUrl) {
+        const botDataUrl = await fetchTelegramBotAvatarDataUrl(tgId, botToken);
+        if (botDataUrl) {
+          const parsedImg = parseAndValidateImageDataUrl(botDataUrl, 2 * 1024 * 1024);
+          if (parsedImg.ok) {
+            const mediaId = `med_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+            await db.media_assets.insertOne({
+              _id: mediaId,
+              userId: userRow._id,
+              kind: 'telegram_avatar',
+              mimeType: parsedImg.mimeType,
+              data: toStorageBinary(parsedImg.buffer),
+              byteSize: parsedImg.buffer.length,
+              createdAt: new Date().toISOString(),
+            });
+            incomingPhotoUrl = `/api/v1/media/${mediaId}`;
+          }
         }
       }
+
+      const { nextTelegramPhotoUrl, nextAvatarUrl } = resolveTelegramLoginAvatarUpdate({
+        existingAvatarUrl: userRow.avatarUrl,
+        existingTelegramPhotoUrl: userRow.telegramPhotoUrl,
+        incomingTelegramPhotoUrl: incomingPhotoUrl,
+      });
+
+      await db.users.updateOne(
+        { _id: userRow._id },
+        { $set: { telegramPhotoUrl: nextTelegramPhotoUrl, avatarUrl: nextAvatarUrl } }
+      );
     }
 
-    const { nextTelegramPhotoUrl, nextAvatarUrl } = resolveTelegramLoginAvatarUpdate({
-      existingAvatarUrl: userRow.avatar_url,
-      existingTelegramPhotoUrl: userRow.telegram_photo_url,
-      incomingTelegramPhotoUrl: incomingPhotoUrl,
+    if (userRow.status === 'BANNED') {
+      res.status(403).json({ error: 'This account is banned.' });
+      return;
+    }
+
+    const session = await createSessionForUser(userRow._id, 'TELEGRAM_MINI_APP');
+    const [profile, rolePermDoc] = await Promise.all([
+      getFullUserProfile(userRow._id, userRow._id),
+      db.role_permissions.findOne({ _id: userRow.role }),
+    ]);
+
+    res.json({
+      token: session.token,
+      expiresAt: session.expiresAt,
+      user: profile,
+      permissions: rolePermDoc?.permissions ?? [],
+      authMode: 'TELEGRAM_MINI_APP',
     });
-    db.prepare('UPDATE users SET telegram_photo_url = ?, avatar_url = ? WHERE id = ?').run(
-      nextTelegramPhotoUrl,
-      nextAvatarUrl,
-      userRow.id
-    );
-  }
-
-  if (userRow.status === 'BANNED') {
-    res.status(403).json({ error: 'This account is banned.' });
-    return;
-  }
-
-  const session = createSessionForUser(userRow.id, 'TELEGRAM_MINI_APP');
-  const profile = getFullUserProfile(userRow.id, userRow.id);
-  const perms = (
-    db
-      .prepare('SELECT permission FROM role_permissions WHERE role = (SELECT role FROM users WHERE id = ?)')
-      .all(userRow.id) as { permission: string }[]
-  ).map((p) => p.permission);
-  res.json({
-    token: session.token,
-    expiresAt: session.expiresAt,
-    user: profile,
-    permissions: perms,
-    authMode: 'TELEGRAM_MINI_APP',
-  });
-});
+  })
+);
 
 const previewAuthSchema = z.object({
   username: z.string().min(2).max(40).default('nadiaanindya'),
@@ -223,107 +256,143 @@ const previewAuthSchema = z.object({
  * Browser preview session bootstrap (only active when ALLOW_PREVIEW_AUTH !== 'false').
  * Issues a real server-signed HMAC session token held in JS memory; never bypasses backend RBAC.
  */
-router.post('/preview', rateLimit(40, 60_000), (req, res) => {
-  if (process.env.ALLOW_PREVIEW_AUTH === 'false') {
-    res.status(403).json({ error: 'Preview authentication is disabled in production.' });
-    return;
-  }
+router.post(
+  '/preview',
+  rateLimit(40, 60_000),
+  asyncHandler(async (req, res) => {
+    if (process.env.ALLOW_PREVIEW_AUTH === 'false') {
+      res.status(403).json({ error: 'Preview authentication is disabled in production.' });
+      return;
+    }
 
-  const parsed = previewAuthSchema.safeParse(req.body ?? {});
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid preview account request.' });
-    return;
-  }
+    const parsed = previewAuthSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid preview account request.' });
+      return;
+    }
 
-  const db = getDb();
-  const user = db
-    .prepare('SELECT id, role, status FROM users WHERE username = ?')
-    .get(parsed.data.username) as { id: string; role: string; status: string } | undefined;
+    const db = await getCollections();
+    const user = await db.users.findOne({ username: parsed.data.username });
+    if (!user) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+    if (user.status === 'BANNED') {
+      res.status(403).json({ error: 'This account is banned.' });
+      return;
+    }
 
-  if (!user) {
-    res.status(404).json({ error: 'Account not found.' });
-    return;
-  }
-  if (user.status === 'BANNED') {
-    res.status(403).json({ error: 'This account is banned.' });
-    return;
-  }
+    const session = await createSessionForUser(user._id, 'PREVIEW_SESSION');
+    const [profile, rolePermDoc] = await Promise.all([
+      getFullUserProfile(user._id, user._id),
+      db.role_permissions.findOne({ _id: user.role }),
+    ]);
 
-  const session = createSessionForUser(user.id, 'PREVIEW_SESSION');
-  const profile = getFullUserProfile(user.id, user.id);
-  const perms = (
-    db.prepare('SELECT permission FROM role_permissions WHERE role = ?').all(user.role) as {
-      permission: string;
-    }[]
-  ).map((p) => p.permission);
+    res.json({
+      token: session.token,
+      expiresAt: session.expiresAt,
+      user: profile,
+      permissions: rolePermDoc?.permissions ?? [],
+      authMode: 'PREVIEW_SESSION',
+    });
+  })
+);
 
-  res.json({
-    token: session.token,
-    expiresAt: session.expiresAt,
-    user: profile,
-    permissions: perms,
-    authMode: 'PREVIEW_SESSION',
-  });
-});
+const ROLE_ORDER: Record<RoleName, number> = {
+  DEVELOPER: 1,
+  ADMIN: 2,
+  MODERATOR: 3,
+  SUPPORT: 4,
+  USER: 5,
+};
 
-router.get('/preview-accounts', (_req, res) => {
-  if (process.env.ALLOW_PREVIEW_AUTH === 'false') {
-    res.json({ accounts: [] });
-    return;
-  }
-  const db = getDb();
-  const accounts = db
-    .prepare(
-      `SELECT id, username, display_name as displayName, avatar_initials as avatarInitials,
-              avatar_color as avatarColor, COALESCE(avatar_url, telegram_photo_url) as avatarUrl,
-              role, telegram_verified as telegramVerified
-       FROM users
-       ORDER BY CASE role
-         WHEN 'DEVELOPER' THEN 1
-         WHEN 'ADMIN' THEN 2
-         WHEN 'MODERATOR' THEN 3
-         WHEN 'SUPPORT' THEN 4
-         ELSE 5
-       END, username ASC`
-    )
-    .all();
-  res.json({ accounts });
-});
+router.get(
+  '/preview-accounts',
+  asyncHandler(async (_req, res) => {
+    if (process.env.ALLOW_PREVIEW_AUTH === 'false') {
+      res.json({ accounts: [] });
+      return;
+    }
+    const db = await getCollections();
+    const users = await db.users.find().toArray();
+    const accounts = users
+      .sort((a, b) => {
+        const rDiff = (ROLE_ORDER[a.role] ?? 9) - (ROLE_ORDER[b.role] ?? 9);
+        if (rDiff !== 0) return rDiff;
+        return a.username.localeCompare(b.username);
+      })
+      .map((u) => ({
+        id: u._id,
+        username: u.username,
+        displayName: u.displayName,
+        avatarInitials: u.avatarInitials,
+        avatarColor: u.avatarColor,
+        avatarUrl: u.avatarUrl ?? u.telegramPhotoUrl ?? null,
+        role: u.role,
+        telegramVerified: u.telegramVerified ? 1 : 0,
+      }));
+    res.json({ accounts });
+  })
+);
 
-router.get('/me', requireAuth, (req, res) => {
-  const profile = getFullUserProfile(req.auth!.userId, req.auth!.userId);
-  if (!profile) {
-    res.status(404).json({ error: 'User not found.' });
-    return;
-  }
-  res.json({
-    user: profile,
-    permissions: req.auth!.permissions,
-  });
-});
+router.get(
+  '/me',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const profile = await getFullUserProfile(req.auth!.userId, req.auth!.userId);
+    if (!profile) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+    res.json({
+      user: profile,
+      permissions: req.auth!.permissions,
+    });
+  })
+);
 
-router.post('/refresh', requireAuth, (req, res) => {
-  const db = getDb();
-  db.prepare('UPDATE sessions SET revoked = 1 WHERE id = ?').run(req.auth!.sessionId);
-  const next = createSessionForUser(req.auth!.userId, 'SESSION_REFRESH');
-  res.json({ token: next.token, expiresAt: next.expiresAt });
-});
+router.post(
+  '/refresh',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const db = await getCollections();
+    await db.sessions.updateOne({ _id: req.auth!.sessionId }, { $set: { revoked: true } });
+    const next = await createSessionForUser(req.auth!.userId, 'SESSION_REFRESH');
+    res.json({ token: next.token, expiresAt: next.expiresAt });
+  })
+);
 
-router.post('/logout', requireAuth, (req, res) => {
-  const db = getDb();
-  db.prepare('UPDATE sessions SET revoked = 1 WHERE id = ?').run(req.auth!.sessionId);
-  res.json({ ok: true });
-});
+router.post(
+  '/logout',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const db = await getCollections();
+    await db.sessions.updateOne({ _id: req.auth!.sessionId }, { $set: { revoked: true } });
+    res.json({ ok: true });
+  })
+);
 
-router.get('/sessions', requireAuth, (req, res) => {
-  const db = getDb();
-  const rows = db
-    .prepare(
-      `SELECT id, auth_method as authMethod, revoked, expires_at as expiresAt, created_at as createdAt
-       FROM sessions WHERE user_id = ? ORDER BY created_at DESC LIMIT 10`
-    )
-    .all(req.auth!.userId);
-  res.json({ sessions: rows, currentSessionId: req.auth!.sessionId });
-});
+router.get(
+  '/sessions',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const db = await getCollections();
+    const rows = await db.sessions
+      .find({ userId: req.auth!.userId })
+      .sort({ createdAt: -1 })
+      .limit(10)
+      .toArray();
+    res.json({
+      sessions: rows.map((s) => ({
+        id: s._id,
+        authMethod: s.authMethod,
+        revoked: s.revoked ? 1 : 0,
+        expiresAt: s.expiresAt,
+        createdAt: s.createdAt,
+      })),
+      currentSessionId: req.auth!.sessionId,
+    });
+  })
+);
 
 export default router;

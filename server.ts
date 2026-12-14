@@ -3,47 +3,11 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
-import { getDb } from './src/server/db/database';
+import { createApiApp } from './src/server/app';
 import { realtimeHub } from './src/server/ws';
-import authRoutes from './src/server/routes/auth';
-import socialRoutes from './src/server/routes/social';
-import streakRoutes from './src/server/routes/streaks';
-import economyRoutes from './src/server/routes/economy';
-import telegramRoutes from './src/server/routes/telegram';
-import adminRoutes from './src/server/routes/admin';
 
 async function startServer() {
-  // Initialize SQLite database & seed data on boot
-  getDb();
-
-  const app = express();
-  app.set('trust proxy', 1);
-  app.use(express.json({ limit: '4mb' }));
-
-  // Healthcheck
-  app.get('/api/v1/health', (_req, res) => {
-    res.json({ ok: true, service: 'npost-api', timestamp: new Date().toISOString() });
-  });
-
-  // Versioned REST API
-  app.use('/api/v1/auth', authRoutes);
-  app.use('/api/v1', socialRoutes);
-  app.use('/api/v1', streakRoutes);
-  app.use('/api/v1', economyRoutes);
-  app.use('/api/v1/telegram', telegramRoutes);
-  app.use('/api/v1/admin', adminRoutes);
-
-  // API 404 handler
-  app.use('/api', (_req, res) => {
-    res.status(404).json({ error: 'API endpoint not found.' });
-  });
-
-  // Centralized error handler
-  app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-    console.error('[npost-api] unhandled error:', err);
-    res.status(500).json({ error: 'Internal server error.' });
-  });
-
+  const app = createApiApp();
   const server = http.createServer(app);
   realtimeHub.attach(server);
 

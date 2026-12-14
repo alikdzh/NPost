@@ -1,9 +1,10 @@
 import crypto from 'node:crypto';
 import express, { Router } from 'express';
 import { z } from 'zod';
-import { getDb, withTransaction } from '../db/database';
+import { getCollections, toNodeBuffer, toStorageBinary } from '../db/database';
+import { escapeMongoRegex } from '../db/config';
 import { getFullUserProfile, getPublicUserSummary, hydratePostRow } from '../db/queries';
-import { rateLimit, requireActiveAccount, requireAuth } from '../middleware/auth';
+import { asyncHandler, rateLimit, requireActiveAccount, requireAuth } from '../middleware/auth';
 import {
   isAllowedProfileMediaUrl,
   parseAndValidateImageDataUrl,
@@ -14,67 +15,90 @@ import type { CommentDTO } from '../../shared/types';
 
 const router = Router();
 
-router.get('/posts', requireAuth, (req, res) => {
-  const feed = String(req.query.feed || 'for_you');
-  const cursor = req.query.cursor ? String(req.query.cursor) : null;
-  const limit = Math.min(30, Math.max(5, Number(req.query.limit || 15)));
-  const viewerId = req.auth!.userId;
-  const db = getDb();
+router.get(
+  '/posts',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const feed = String(req.query.feed || 'for_you');
+    const cursor = req.query.cursor ? String(req.query.cursor) : null;
+    const limit = Math.min(30, Math.max(5, Number(req.query.limit || 15)));
+    const viewerId = req.auth!.userId;
+    const db = await getCollections();
 
-  let rows: { id: string; created_at: string }[] = [];
+    const [blockedDocs, mutedDocs, followDocs] = await Promise.all([
+      db.user_blocks.find({ blockerId: viewerId }).toArray(),
+      db.user_mutes.find({ muterId: viewerId }).toArray(),
+      feed === 'following' ? db.follows.find({ followerId: viewerId }).toArray() : Promise.resolve([]),
+    ]);
 
-  if (feed === 'following') {
-    rows = db
-      .prepare(
-        `SELECT p.id, p.created_at FROM posts p
-         WHERE p.moderation_status = 'VISIBLE'
-           AND (p.author_id = ? OR p.author_id IN (SELECT following_id FROM follows WHERE follower_id = ?))
-           AND p.author_id NOT IN (SELECT blocked_id FROM user_blocks WHERE blocker_id = ?)
-           AND p.author_id NOT IN (SELECT muted_id FROM user_mutes WHERE muter_id = ?)
-           ${cursor ? 'AND p.created_at < ?' : ''}
-         ORDER BY p.created_at DESC LIMIT ?`
-      )
-      .all(
-        ...(cursor
-          ? [viewerId, viewerId, viewerId, viewerId, cursor, limit]
-          : [viewerId, viewerId, viewerId, viewerId, limit])
-      ) as { id: string; created_at: string }[];
-  } else if (feed === 'trending') {
-    rows = db
-      .prepare(
-        `SELECT p.id, p.created_at,
-                (p.views_count + (SELECT COUNT(*) FROM post_likes pl WHERE pl.post_id = p.id) * 15 +
-                 (SELECT COUNT(*) FROM comments c WHERE c.post_id = p.id) * 20) as score
-         FROM posts p
-         WHERE p.moderation_status = 'VISIBLE'
-           AND p.author_id NOT IN (SELECT blocked_id FROM user_blocks WHERE blocker_id = ?)
-           AND p.author_id NOT IN (SELECT muted_id FROM user_mutes WHERE muter_id = ?)
-         ORDER BY score DESC, p.created_at DESC LIMIT ?`
-      )
-      .all(viewerId, viewerId, limit) as { id: string; created_at: string }[];
-  } else {
-    rows = db
-      .prepare(
-        `SELECT p.id, p.created_at FROM posts p
-         WHERE p.moderation_status = 'VISIBLE'
-           AND p.author_id NOT IN (SELECT blocked_id FROM user_blocks WHERE blocker_id = ?)
-           AND p.author_id NOT IN (SELECT muted_id FROM user_mutes WHERE muter_id = ?)
-           ${cursor ? 'AND p.created_at < ?' : ''}
-         ORDER BY p.created_at DESC LIMIT ?`
-      )
-      .all(...(cursor ? [viewerId, viewerId, cursor, limit] : [viewerId, viewerId, limit])) as {
-      id: string;
-      created_at: string;
-    }[];
-  }
+    const excludedIds = Array.from(
+      new Set([...blockedDocs.map((d) => d.blockedId), ...mutedDocs.map((d) => d.mutedId)])
+    );
 
-  const posts = rows.map((r) => hydratePostRow(r.id, viewerId)).filter(Boolean);
-  const nextCursor = rows.length === limit ? rows[rows.length - 1].created_at : null;
-  res.json({ posts, nextCursor });
-});
+    const filter: Record<string, unknown> = { moderationStatus: 'VISIBLE' };
+
+    if (feed === 'following') {
+      const allowedSet = new Set([viewerId, ...followDocs.map((f) => f.followingId)]);
+      for (const ex of excludedIds) allowedSet.delete(ex);
+      filter.authorId = { $in: Array.from(allowedSet) };
+    } else if (excludedIds.length > 0) {
+      filter.authorId = { $nin: excludedIds };
+    }
+
+    if (cursor && feed !== 'trending') {
+      filter.createdAt = { $lt: cursor };
+    }
+
+    let selectedIds: { id: string; createdAt: string }[] = [];
+
+    if (feed === 'trending') {
+      const candidatePosts = await db.posts.find(filter).sort({ createdAt: -1 }).limit(80).toArray();
+      const postIds = candidatePosts.map((p) => p._id);
+      const [likes, comments] =
+        postIds.length > 0
+          ? await Promise.all([
+              db.post_likes.find({ postId: { $in: postIds } }).toArray(),
+              db.comments.find({ postId: { $in: postIds }, moderationStatus: 'VISIBLE' }).toArray(),
+            ])
+          : [[], []];
+
+      const likeCountMap = new Map<string, number>();
+      for (const l of likes) likeCountMap.set(l.postId, (likeCountMap.get(l.postId) ?? 0) + 1);
+      const commentCountMap = new Map<string, number>();
+      for (const c of comments) commentCountMap.set(c.postId, (commentCountMap.get(c.postId) ?? 0) + 1);
+
+      selectedIds = candidatePosts
+        .map((p) => ({
+          id: p._id,
+          createdAt: p.createdAt,
+          score:
+            p.viewsCount +
+            (likeCountMap.get(p._id) ?? 0) * 15 +
+            (commentCountMap.get(p._id) ?? 0) * 20,
+        }))
+        .sort((a, b) => b.score - a.score || b.createdAt.localeCompare(a.createdAt))
+        .slice(0, limit)
+        .map(({ id, createdAt }) => ({ id, createdAt }));
+    } else {
+      const rows = await db.posts.find(filter).sort({ createdAt: -1 }).limit(limit).toArray();
+      selectedIds = rows.map((r) => ({ id: r._id, createdAt: r.createdAt }));
+    }
+
+    const hydrated = await Promise.all(selectedIds.map((r) => hydratePostRow(r.id, viewerId)));
+    const posts = hydrated.filter((p): p is NonNullable<typeof p> => Boolean(p));
+    const nextCursor =
+      selectedIds.length === limit ? selectedIds[selectedIds.length - 1].createdAt : null;
+
+    res.json({ posts, nextCursor });
+  })
+);
 
 const createPostSchema = z.object({
-  content: z.string().trim().min(1, 'Post content cannot be empty.').max(300, 'Max 300 characters.'),
+  content: z
+    .string()
+    .trim()
+    .min(1, 'Post content cannot be empty.')
+    .max(300, 'Max 300 characters.'),
   hashtags: z.array(z.string().max(40)).max(8).optional(),
   mediaUrls: z
     .array(
@@ -82,7 +106,8 @@ const createPostSchema = z.object({
         .string()
         .max(2_000_000)
         .refine(
-          (val) => val.startsWith('data:image/') || val.startsWith('card://') || val.startsWith('/'),
+          (val) =>
+            val.startsWith('data:image/') || val.startsWith('card://') || val.startsWith('/'),
           'Invalid media format.'
         )
     )
@@ -92,267 +117,315 @@ const createPostSchema = z.object({
   quotedPostId: z.string().optional(),
 });
 
-router.post('/posts', requireAuth, requireActiveAccount, rateLimit(20, 60_000), (req, res) => {
-  const parsed = createPostSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid post data.' });
-    return;
-  }
+router.post(
+  '/posts',
+  requireAuth,
+  requireActiveAccount,
+  rateLimit(20, 60_000),
+  asyncHandler(async (req, res) => {
+    const parsed = createPostSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid post data.' });
+      return;
+    }
 
-  const inlineTags = parsed.data.content.match(/#[A-Za-z0-9_]+/g) ?? [];
-  const mergedTags = Array.from(
-    new Set([
-      ...(parsed.data.hashtags ?? []).map((t) => (t.startsWith('#') ? t : `#${t}`)),
-      ...inlineTags,
-    ])
-  ).slice(0, 8);
+    const inlineTags = parsed.data.content.match(/#[A-Za-z0-9_]+/g) ?? [];
+    const mergedTags = Array.from(
+      new Set([
+        ...(parsed.data.hashtags ?? []).map((t) => (t.startsWith('#') ? t : `#${t}`)),
+        ...inlineTags,
+      ])
+    ).slice(0, 8);
 
-  const postId = `p_${crypto.randomUUID().slice(0, 12)}`;
-  const nowIso = new Date().toISOString();
-  const db = getDb();
+    const postId = `p_${crypto.randomUUID().slice(0, 12)}`;
+    const nowIso = new Date().toISOString();
+    const db = await getCollections();
 
-  db.prepare(
-    `INSERT INTO posts (id, author_id, content, hashtags_json, media_urls_json, reply_policy, quoted_post_id, views_count, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`
-  ).run(
-    postId,
-    req.auth!.userId,
-    parsed.data.content,
-    JSON.stringify(mergedTags),
-    JSON.stringify(parsed.data.mediaUrls ?? []),
-    parsed.data.replyPolicy,
-    parsed.data.quotedPostId ?? null,
-    nowIso
-  );
+    await db.posts.insertOne({
+      _id: postId,
+      authorId: req.auth!.userId,
+      content: parsed.data.content,
+      hashtags: mergedTags,
+      mediaUrls: parsed.data.mediaUrls ?? [],
+      replyPolicy: parsed.data.replyPolicy,
+      quotedPostId: parsed.data.quotedPostId ?? null,
+      viewsCount: 1,
+      moderationStatus: 'VISIBLE',
+      moderationReason: null,
+      createdAt: nowIso,
+    });
 
-  const post = hydratePostRow(postId, req.auth!.userId);
-  realtimeHub.broadcast({ type: 'POST_CREATED', payload: post });
-  res.status(201).json({ post });
-});
+    const post = await hydratePostRow(postId, req.auth!.userId);
+    realtimeHub.broadcast({ type: 'POST_CREATED', payload: post });
+    res.status(201).json({ post });
+  })
+);
 
-router.get('/posts/:id', requireAuth, (req, res) => {
-  const postId = String(req.params.id);
-  const viewerId = req.auth!.userId;
-  const db = getDb();
+router.get(
+  '/posts/:id',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const postId = String(req.params.id);
+    const viewerId = req.auth!.userId;
+    const db = await getCollections();
 
-  db.prepare('UPDATE posts SET views_count = views_count + 1 WHERE id = ?').run(postId);
-  const post = hydratePostRow(postId, viewerId);
-  if (!post || post.moderationStatus === 'REMOVED') {
-    res.status(404).json({ error: 'Post not found.' });
-    return;
-  }
+    await db.posts.updateOne({ _id: postId }, { $inc: { viewsCount: 1 } });
+    const post = await hydratePostRow(postId, viewerId);
+    if (!post || post.moderationStatus === 'REMOVED') {
+      res.status(404).json({ error: 'Post not found.' });
+      return;
+    }
 
-  const rawComments = db
-    .prepare(
-      `SELECT c.id, c.post_id, c.parent_id, c.author_id, c.content, c.created_at,
-              (SELECT COUNT(*) FROM comment_likes cl WHERE cl.comment_id = c.id) as likes_count,
-              EXISTS(SELECT 1 FROM comment_likes cl WHERE cl.comment_id = c.id AND cl.user_id = ?) as is_liked
-       FROM comments c
-       WHERE c.post_id = ? AND c.moderation_status = 'VISIBLE'
-       ORDER BY c.created_at ASC`
-    )
-    .all(viewerId, postId) as {
-    id: string;
-    post_id: string;
-    parent_id: string | null;
-    author_id: string;
-    content: string;
-    created_at: string;
-    likes_count: number;
-    is_liked: number;
-  }[];
+    const rawComments = await db.comments
+      .find({ postId, moderationStatus: 'VISIBLE' })
+      .sort({ createdAt: 1 })
+      .toArray();
 
-  const byId = new Map<string, CommentDTO>();
-  const roots: CommentDTO[] = [];
+    const commentIds = rawComments.map((c) => c._id);
+    const allCommentLikes =
+      commentIds.length > 0
+        ? await db.comment_likes.find({ commentId: { $in: commentIds } }).toArray()
+        : [];
 
-  for (const r of rawComments) {
-    const author = getPublicUserSummary(r.author_id);
-    if (!author) continue;
-    const node: CommentDTO = {
-      id: r.id,
-      postId: r.post_id,
-      parentId: r.parent_id,
-      author,
-      content: r.content,
-      likesCount: r.likes_count,
-      isLiked: r.is_liked === 1,
-      createdAt: r.created_at,
-      replies: [],
-    };
-    byId.set(node.id, node);
-  }
+    const likesByComment = new Map<string, number>();
+    const likedByViewer = new Set<string>();
+    for (const cl of allCommentLikes) {
+      likesByComment.set(cl.commentId, (likesByComment.get(cl.commentId) ?? 0) + 1);
+      if (cl.userId === viewerId) likedByViewer.add(cl.commentId);
+    }
 
-  for (const node of byId.values()) {
-    if (node.parentId && byId.has(node.parentId)) {
-      byId.get(node.parentId)!.replies!.push(node);
+    const byId = new Map<string, CommentDTO>();
+    const roots: CommentDTO[] = [];
+
+    for (const r of rawComments) {
+      const author = await getPublicUserSummary(r.authorId);
+      if (!author) continue;
+      const node: CommentDTO = {
+        id: r._id,
+        postId: r.postId,
+        parentId: r.parentId,
+        author,
+        content: r.content,
+        likesCount: likesByComment.get(r._id) ?? 0,
+        isLiked: likedByViewer.has(r._id),
+        createdAt: r.createdAt,
+        replies: [],
+      };
+      byId.set(node.id, node);
+    }
+
+    for (const node of byId.values()) {
+      if (node.parentId && byId.has(node.parentId)) {
+        byId.get(node.parentId)!.replies!.push(node);
+      } else {
+        roots.push(node);
+      }
+    }
+
+    res.json({ post, comments: roots });
+  })
+);
+
+router.post(
+  '/posts/:id/like',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const postId = String(req.params.id);
+    const userId = req.auth!.userId;
+    const db = await getCollections();
+
+    const post = await db.posts.findOne({ _id: postId });
+    if (!post) {
+      res.status(404).json({ error: 'Post not found.' });
+      return;
+    }
+
+    const likeId = `${userId}__${postId}`;
+    const existing = await db.post_likes.findOne({ _id: likeId });
+
+    if (existing) {
+      await db.post_likes.deleteOne({ _id: likeId });
     } else {
-      roots.push(node);
-    }
-  }
-
-  res.json({ post, comments: roots });
-});
-
-router.post('/posts/:id/like', requireAuth, (req, res) => {
-  const postId = String(req.params.id);
-  const userId = req.auth!.userId;
-  const db = getDb();
-
-  const post = db.prepare('SELECT id, author_id FROM posts WHERE id = ?').get(postId) as
-    | { id: string; author_id: string }
-    | undefined;
-  if (!post) {
-    res.status(404).json({ error: 'Post not found.' });
-    return;
-  }
-
-  const existing = db
-    .prepare('SELECT 1 FROM post_likes WHERE user_id = ? AND post_id = ?')
-    .get(userId, postId);
-
-  if (existing) {
-    db.prepare('DELETE FROM post_likes WHERE user_id = ? AND post_id = ?').run(userId, postId);
-  } else {
-    db.prepare('INSERT INTO post_likes (user_id, post_id) VALUES (?, ?)').run(userId, postId);
-    if (post.author_id !== userId) {
-      const notifId = `n_${crypto.randomUUID().slice(0, 10)}`;
-      db.prepare(
-        `INSERT INTO notifications (id, user_id, category, type, actor_id, title, body, target_route)
-         VALUES (?, ?, 'SOCIAL', 'LIKE', ?, ?, 'Liked your moment on NPost.', ?)`
-      ).run(
-        notifId,
-        post.author_id,
+      const nowIso = new Date().toISOString();
+      await db.post_likes.insertOne({
+        _id: likeId,
         userId,
-        `${req.auth!.displayName} liked your post`,
-        `/post/${postId}`
-      );
-      realtimeHub.broadcast({ type: 'NOTIFICATION_NEW', payload: { userId: post.author_id } });
+        postId,
+        createdAt: nowIso,
+      });
+      if (post.authorId !== userId) {
+        await db.notifications.insertOne({
+          _id: `n_${crypto.randomUUID().slice(0, 10)}`,
+          userId: post.authorId,
+          category: 'SOCIAL',
+          type: 'LIKE',
+          actorId: userId,
+          title: `${req.auth!.displayName} liked your post`,
+          body: 'Liked your moment on NPost.',
+          invitationId: null,
+          invitationType: null,
+          targetRoute: `/post/${postId}`,
+          isRead: false,
+          createdAt: nowIso,
+        });
+        realtimeHub.broadcast({ type: 'NOTIFICATION_NEW', payload: { userId: post.authorId } });
+      }
     }
-  }
 
-  const updated = hydratePostRow(postId, userId);
-  res.json({ post: updated });
-});
+    const updated = await hydratePostRow(postId, userId);
+    res.json({ post: updated });
+  })
+);
 
-router.post('/posts/:id/repost', requireAuth, requireActiveAccount, (req, res) => {
-  const postId = String(req.params.id);
-  const userId = req.auth!.userId;
-  const isStitch = req.body?.isStitch ? 1 : 0;
-  const db = getDb();
+router.post(
+  '/posts/:id/repost',
+  requireAuth,
+  requireActiveAccount,
+  asyncHandler(async (req, res) => {
+    const postId = String(req.params.id);
+    const userId = req.auth!.userId;
+    const isStitch = Boolean(req.body?.isStitch);
+    const db = await getCollections();
 
-  const existing = db
-    .prepare('SELECT 1 FROM post_reposts WHERE user_id = ? AND post_id = ?')
-    .get(userId, postId);
+    const repostId = `${userId}__${postId}`;
+    const existing = await db.post_reposts.findOne({ _id: repostId });
 
-  if (existing) {
-    db.prepare('DELETE FROM post_reposts WHERE user_id = ? AND post_id = ?').run(userId, postId);
-  } else {
-    db.prepare('INSERT INTO post_reposts (user_id, post_id, is_stitch) VALUES (?, ?, ?)').run(
-      userId,
-      postId,
-      isStitch
-    );
-  }
-  const updated = hydratePostRow(postId, userId);
-  res.json({ post: updated });
-});
+    if (existing) {
+      await db.post_reposts.deleteOne({ _id: repostId });
+    } else {
+      await db.post_reposts.insertOne({
+        _id: repostId,
+        userId,
+        postId,
+        isStitch,
+        createdAt: new Date().toISOString(),
+      });
+    }
+    const updated = await hydratePostRow(postId, userId);
+    res.json({ post: updated });
+  })
+);
 
-router.post('/posts/:id/save', requireAuth, (req, res) => {
-  const postId = String(req.params.id);
-  const userId = req.auth!.userId;
-  const db = getDb();
+router.post(
+  '/posts/:id/save',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const postId = String(req.params.id);
+    const userId = req.auth!.userId;
+    const db = await getCollections();
 
-  const existing = db
-    .prepare('SELECT 1 FROM saved_posts WHERE user_id = ? AND post_id = ?')
-    .get(userId, postId);
-  if (existing) {
-    db.prepare('DELETE FROM saved_posts WHERE user_id = ? AND post_id = ?').run(userId, postId);
-  } else {
-    db.prepare('INSERT INTO saved_posts (user_id, post_id) VALUES (?, ?)').run(userId, postId);
-  }
-  const updated = hydratePostRow(postId, userId);
-  res.json({ post: updated });
-});
+    const saveId = `${userId}__${postId}`;
+    const existing = await db.saved_posts.findOne({ _id: saveId });
+    if (existing) {
+      await db.saved_posts.deleteOne({ _id: saveId });
+    } else {
+      await db.saved_posts.insertOne({
+        _id: saveId,
+        userId,
+        postId,
+        createdAt: new Date().toISOString(),
+      });
+    }
+    const updated = await hydratePostRow(postId, userId);
+    res.json({ post: updated });
+  })
+);
 
 const commentSchema = z.object({
   content: z.string().trim().min(1).max(300),
   parentId: z.string().optional().nullable(),
 });
 
-router.post('/posts/:id/comments', requireAuth, requireActiveAccount, (req, res) => {
-  const postId = String(req.params.id);
-  const parsed = commentSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Comment must be between 1 and 300 characters.' });
-    return;
-  }
-
-  const db = getDb();
-  const post = db.prepare('SELECT id, author_id, reply_policy FROM posts WHERE id = ?').get(postId) as
-    | { id: string; author_id: string; reply_policy: string }
-    | undefined;
-  if (!post) {
-    res.status(404).json({ error: 'Post not found.' });
-    return;
-  }
-
-  const commentId = `c_${crypto.randomUUID().slice(0, 10)}`;
-  const createdAt = new Date().toISOString();
-  db.prepare(
-    'INSERT INTO comments (id, post_id, parent_id, author_id, content, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-  ).run(commentId, postId, parsed.data.parentId ?? null, req.auth!.userId, parsed.data.content, createdAt);
-
-  if (post.author_id !== req.auth!.userId) {
-    db.prepare(
-      `INSERT INTO notifications (id, user_id, category, type, actor_id, title, body, target_route)
-       VALUES (?, ?, 'SOCIAL', 'COMMENT', ?, ?, ?, ?)`
-    ).run(
-      `n_${crypto.randomUUID().slice(0, 10)}`,
-      post.author_id,
-      req.auth!.userId,
-      `${req.auth!.displayName} commented`,
-      parsed.data.content,
-      `/post/${postId}`
-    );
-  }
-
-  const author = getPublicUserSummary(req.auth!.userId);
-  const comment: CommentDTO = {
-    id: commentId,
-    postId,
-    parentId: parsed.data.parentId ?? null,
-    author: author!,
-    content: parsed.data.content,
-    likesCount: 0,
-    isLiked: false,
-    createdAt,
-    replies: [],
-  };
-
-  realtimeHub.broadcast({ type: 'COMMENT_ADDED', payload: { postId, comment } });
-  res.status(201).json({ comment });
-});
-
-router.post('/comments/:id/like', requireAuth, (req, res) => {
-  const commentId = String(req.params.id);
-  const userId = req.auth!.userId;
-  const db = getDb();
-
-  const existing = db
-    .prepare('SELECT 1 FROM comment_likes WHERE user_id = ? AND comment_id = ?')
-    .get(userId, commentId);
-  if (existing) {
-    db.prepare('DELETE FROM comment_likes WHERE user_id = ? AND comment_id = ?').run(userId, commentId);
-  } else {
-    db.prepare('INSERT INTO comment_likes (user_id, comment_id) VALUES (?, ?)').run(userId, commentId);
-  }
-  const likesCount = (
-    db.prepare('SELECT COUNT(*) as c FROM comment_likes WHERE comment_id = ?').get(commentId) as {
-      c: number;
+router.post(
+  '/posts/:id/comments',
+  requireAuth,
+  requireActiveAccount,
+  asyncHandler(async (req, res) => {
+    const postId = String(req.params.id);
+    const parsed = commentSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Comment must be between 1 and 300 characters.' });
+      return;
     }
-  ).c;
-  res.json({ commentId, likesCount, isLiked: !existing });
-});
+
+    const db = await getCollections();
+    const post = await db.posts.findOne({ _id: postId });
+    if (!post) {
+      res.status(404).json({ error: 'Post not found.' });
+      return;
+    }
+
+    const commentId = `c_${crypto.randomUUID().slice(0, 10)}`;
+    const createdAt = new Date().toISOString();
+    await db.comments.insertOne({
+      _id: commentId,
+      postId,
+      parentId: parsed.data.parentId ?? null,
+      authorId: req.auth!.userId,
+      content: parsed.data.content,
+      moderationStatus: 'VISIBLE',
+      createdAt,
+    });
+
+    if (post.authorId !== req.auth!.userId) {
+      await db.notifications.insertOne({
+        _id: `n_${crypto.randomUUID().slice(0, 10)}`,
+        userId: post.authorId,
+        category: 'SOCIAL',
+        type: 'COMMENT',
+        actorId: req.auth!.userId,
+        title: `${req.auth!.displayName} commented`,
+        body: parsed.data.content,
+        invitationId: null,
+        invitationType: null,
+        targetRoute: `/post/${postId}`,
+        isRead: false,
+        createdAt,
+      });
+    }
+
+    const author = await getPublicUserSummary(req.auth!.userId);
+    const comment: CommentDTO = {
+      id: commentId,
+      postId,
+      parentId: parsed.data.parentId ?? null,
+      author: author!,
+      content: parsed.data.content,
+      likesCount: 0,
+      isLiked: false,
+      createdAt,
+      replies: [],
+    };
+
+    realtimeHub.broadcast({ type: 'COMMENT_ADDED', payload: { postId, comment } });
+    res.status(201).json({ comment });
+  })
+);
+
+router.post(
+  '/comments/:id/like',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const commentId = String(req.params.id);
+    const userId = req.auth!.userId;
+    const db = await getCollections();
+
+    const likeId = `${userId}__${commentId}`;
+    const existing = await db.comment_likes.findOne({ _id: likeId });
+    if (existing) {
+      await db.comment_likes.deleteOne({ _id: likeId });
+    } else {
+      await db.comment_likes.insertOne({
+        _id: likeId,
+        userId,
+        commentId,
+        createdAt: new Date().toISOString(),
+      });
+    }
+    const likesCount = await db.comment_likes.countDocuments({ commentId });
+    res.json({ commentId, likesCount, isLiked: !existing });
+  })
+);
 
 const reportSchema = z.object({
   targetType: z.enum(['POST', 'COMMENT', 'USER']),
@@ -360,61 +433,95 @@ const reportSchema = z.object({
   reason: z.string().trim().min(3).max(240),
 });
 
-router.post('/reports', requireAuth, (req, res) => {
-  const parsed = reportSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid report payload.' });
-    return;
-  }
-  const db = getDb();
-  const id = `rep_${crypto.randomUUID().slice(0, 10)}`;
-  db.prepare(
-    'INSERT INTO reports (id, reporter_id, target_type, target_id, reason) VALUES (?, ?, ?, ?, ?)'
-  ).run(id, req.auth!.userId, parsed.data.targetType, parsed.data.targetId, parsed.data.reason);
-  res.status(201).json({ ok: true, reportId: id });
-});
+router.post(
+  '/reports',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const parsed = reportSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid report payload.' });
+      return;
+    }
+    const db = await getCollections();
+    const id = `rep_${crypto.randomUUID().slice(0, 10)}`;
+    await db.reports.insertOne({
+      _id: id,
+      reporterId: req.auth!.userId,
+      targetType: parsed.data.targetType,
+      targetId: parsed.data.targetId,
+      reason: parsed.data.reason,
+      status: 'PENDING',
+      reviewedBy: null,
+      resolutionNote: null,
+      createdAt: new Date().toISOString(),
+      resolvedAt: null,
+    });
+    res.status(201).json({ ok: true, reportId: id });
+  })
+);
 
-router.get('/profiles/:username', requireAuth, (req, res) => {
-  const username = String(req.params.username).replace(/^@/, '');
-  const db = getDb();
-  const row = db.prepare('SELECT id FROM users WHERE username = ?').get(username) as
-    | { id: string }
-    | undefined;
-  if (!row) {
-    res.status(404).json({ error: 'Profile not found.' });
-    return;
-  }
+router.get(
+  '/profiles/:username',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const username = String(req.params.username).replace(/^@/, '');
+    const db = await getCollections();
+    const user = await db.users.findOne({ username });
+    if (!user) {
+      res.status(404).json({ error: 'Profile not found.' });
+      return;
+    }
 
-  const profile = getFullUserProfile(row.id, req.auth!.userId);
-  const postsRows = db
-    .prepare(
-      "SELECT id FROM posts WHERE author_id = ? AND moderation_status = 'VISIBLE' ORDER BY created_at DESC LIMIT 30"
-    )
-    .all(row.id) as { id: string }[];
-  const likedRows = db
-    .prepare(
-      `SELECT p.id FROM post_likes pl
-       JOIN posts p ON p.id = pl.post_id
-       WHERE pl.user_id = ? AND p.moderation_status = 'VISIBLE'
-       ORDER BY pl.created_at DESC LIMIT 30`
-    )
-    .all(row.id) as { id: string }[];
-  const repliesRows = db
-    .prepare(
-      `SELECT c.id, c.content, c.created_at as createdAt, c.post_id as postId, p.content as postContent
-       FROM comments c JOIN posts p ON p.id = c.post_id
-       WHERE c.author_id = ? AND c.moderation_status = 'VISIBLE'
-       ORDER BY c.created_at DESC LIMIT 30`
-    )
-    .all(row.id);
+    const [profile, postsRows, likedDocs, commentRows] = await Promise.all([
+      getFullUserProfile(user._id, req.auth!.userId),
+      db.posts
+        .find({ authorId: user._id, moderationStatus: 'VISIBLE' })
+        .sort({ createdAt: -1 })
+        .limit(30)
+        .toArray(),
+      db.post_likes.find({ userId: user._id }).sort({ createdAt: -1 }).limit(30).toArray(),
+      db.comments
+        .find({ authorId: user._id, moderationStatus: 'VISIBLE' })
+        .sort({ createdAt: -1 })
+        .limit(30)
+        .toArray(),
+    ]);
 
-  res.json({
-    profile,
-    posts: postsRows.map((p) => hydratePostRow(p.id, req.auth!.userId)).filter(Boolean),
-    likedPosts: likedRows.map((p) => hydratePostRow(p.id, req.auth!.userId)).filter(Boolean),
-    replies: repliesRows,
-  });
-});
+    const likedPostDocs =
+      likedDocs.length > 0
+        ? await db.posts
+            .find({ _id: { $in: likedDocs.map((l) => l.postId) }, moderationStatus: 'VISIBLE' })
+            .toArray()
+        : [];
+    const likedPostSet = new Set(likedPostDocs.map((p) => p._id));
+    const orderedLikedIds = likedDocs.map((l) => l.postId).filter((id) => likedPostSet.has(id));
+
+    const commentedPostIds = Array.from(new Set(commentRows.map((c) => c.postId)));
+    const commentedPosts =
+      commentedPostIds.length > 0
+        ? await db.posts.find({ _id: { $in: commentedPostIds } }).toArray()
+        : [];
+    const postContentMap = new Map(commentedPosts.map((p) => [p._id, p.content]));
+
+    const [hydratedPosts, hydratedLiked] = await Promise.all([
+      Promise.all(postsRows.map((p) => hydratePostRow(p._id, req.auth!.userId))),
+      Promise.all(orderedLikedIds.map((id) => hydratePostRow(id, req.auth!.userId))),
+    ]);
+
+    res.json({
+      profile,
+      posts: hydratedPosts.filter(Boolean),
+      likedPosts: hydratedLiked.filter(Boolean),
+      replies: commentRows.map((c) => ({
+        id: c._id,
+        content: c.content,
+        createdAt: c.createdAt,
+        postId: c.postId,
+        postContent: postContentMap.get(c.postId) ?? '',
+      })),
+    });
+  })
+);
 
 const uploadProfileMediaSchema = z.object({
   kind: z.enum(['avatar', 'cover']),
@@ -426,7 +533,7 @@ router.post(
   requireAuth,
   requireActiveAccount,
   rateLimit(25, 60_000),
-  (req, res) => {
+  asyncHandler(async (req, res) => {
     const parsed = uploadProfileMediaSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid image upload payload.' });
@@ -439,25 +546,24 @@ router.post(
       return;
     }
 
-    const db = getDb();
+    const db = await getCollections();
     const mediaId = `med_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
-    db.prepare(
-      'INSERT INTO media_assets (id, user_id, kind, mime_type, data, byte_size) VALUES (?, ?, ?, ?, ?, ?)'
-    ).run(
-      mediaId,
-      req.auth!.userId,
-      parsed.data.kind,
-      validated.mimeType,
-      validated.buffer,
-      validated.buffer.length
-    );
+    await db.media_assets.insertOne({
+      _id: mediaId,
+      userId: req.auth!.userId,
+      kind: parsed.data.kind,
+      mimeType: validated.mimeType,
+      data: toStorageBinary(validated.buffer),
+      byteSize: validated.buffer.length,
+      createdAt: new Date().toISOString(),
+    });
 
     res.status(201).json({
       id: mediaId,
       url: `/api/v1/media/${mediaId}`,
       mimeType: validated.mimeType,
     });
-  }
+  })
 );
 
 router.post(
@@ -477,7 +583,7 @@ router.post(
     ],
     limit: '10mb',
   }),
-  (req, res) => {
+  asyncHandler(async (req, res) => {
     const kindParam = String(req.query.kind || '');
     if (kindParam !== 'avatar' && kindParam !== 'cover') {
       res.status(400).json({ error: 'Invalid media kind.' });
@@ -496,25 +602,24 @@ router.post(
       return;
     }
 
-    const db = getDb();
+    const db = await getCollections();
     const mediaId = `med_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
-    db.prepare(
-      'INSERT INTO media_assets (id, user_id, kind, mime_type, data, byte_size) VALUES (?, ?, ?, ?, ?, ?)'
-    ).run(
-      mediaId,
-      req.auth!.userId,
-      kindParam,
-      validated.mimeType,
-      validated.buffer,
-      validated.buffer.length
-    );
+    await db.media_assets.insertOne({
+      _id: mediaId,
+      userId: req.auth!.userId,
+      kind: kindParam,
+      mimeType: validated.mimeType,
+      data: toStorageBinary(validated.buffer),
+      byteSize: validated.buffer.length,
+      createdAt: new Date().toISOString(),
+    });
 
     res.status(201).json({
       id: mediaId,
       url: `/api/v1/media/${mediaId}`,
       mimeType: validated.mimeType,
     });
-  }
+  })
 );
 
 const ALLOWED_SERVED_MIMES = new Set([
@@ -526,52 +631,53 @@ const ALLOWED_SERVED_MIMES = new Set([
   'video/webm',
 ]);
 
-router.get('/media/:id', (req, res) => {
-  const id = String(req.params.id || '');
-  if (!/^med_[A-Za-z0-9_-]{6,48}$/.test(id)) {
-    res.status(404).json({ error: 'Media not found.' });
-    return;
-  }
-
-  const db = getDb();
-  const row = db
-    .prepare('SELECT mime_type, data FROM media_assets WHERE id = ?')
-    .get(id) as { mime_type: string; data: Uint8Array } | undefined;
-
-  if (!row || !ALLOWED_SERVED_MIMES.has(row.mime_type)) {
-    res.status(404).json({ error: 'Media not found.' });
-    return;
-  }
-
-  const buf = Buffer.from(row.data);
-  const total = buf.length;
-
-  res.setHeader('Content-Type', row.mime_type);
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Content-Disposition', 'inline');
-  res.setHeader('Accept-Ranges', 'bytes');
-  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-
-  const rangeHeader = req.headers.range;
-  if (rangeHeader && /^bytes=\d*-\d*$/.test(rangeHeader)) {
-    const [startRaw, endRaw] = rangeHeader.replace('bytes=', '').split('-');
-    const start = startRaw ? Number(startRaw) : 0;
-    const end = endRaw ? Math.min(total - 1, Number(endRaw)) : total - 1;
-    if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
-      res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+router.get(
+  '/media/:id',
+  asyncHandler(async (req, res) => {
+    const id = String(req.params.id || '');
+    if (!/^med_[A-Za-z0-9_-]{6,48}$/.test(id)) {
+      res.status(404).json({ error: 'Media not found.' });
       return;
     }
-    const chunk = buf.subarray(start, end + 1);
-    res.status(206);
-    res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
-    res.setHeader('Content-Length', String(chunk.length));
-    res.send(chunk);
-    return;
-  }
 
-  res.setHeader('Content-Length', String(total));
-  res.send(buf);
-});
+    const db = await getCollections();
+    const row = await db.media_assets.findOne({ _id: id });
+
+    if (!row || !ALLOWED_SERVED_MIMES.has(row.mimeType)) {
+      res.status(404).json({ error: 'Media not found.' });
+      return;
+    }
+
+    const buf = toNodeBuffer(row.data);
+    const total = buf.length;
+
+    res.setHeader('Content-Type', row.mimeType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', 'inline');
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+
+    const rangeHeader = req.headers.range;
+    if (rangeHeader && /^bytes=\d*-\d*$/.test(rangeHeader)) {
+      const [startRaw, endRaw] = rangeHeader.replace('bytes=', '').split('-');
+      const start = startRaw ? Number(startRaw) : 0;
+      const end = endRaw ? Math.min(total - 1, Number(endRaw)) : total - 1;
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
+        res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+        return;
+      }
+      const chunk = buf.subarray(start, end + 1);
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+      res.setHeader('Content-Length', String(chunk.length));
+      res.send(chunk);
+      return;
+    }
+
+    res.setHeader('Content-Length', String(total));
+    res.send(buf);
+  })
+);
 
 const editProfileSchema = z.object({
   displayName: z.string().trim().min(2).max(50),
@@ -592,230 +698,260 @@ const editProfileSchema = z.object({
     .refine((val) => isAllowedProfileMediaUrl(val), 'Invalid cover photo URL.'),
 });
 
-router.patch('/profiles/me', requireAuth, (req, res) => {
-  const parsed = editProfileSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid profile update.' });
-    return;
-  }
-  const db = getDb();
-  const userId = req.auth!.userId;
-  const initials = parsed.data.displayName.slice(0, 1).toUpperCase();
+router.patch(
+  '/profiles/me',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const parsed = editProfileSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid profile update.' });
+      return;
+    }
+    const db = await getCollections();
+    const userId = req.auth!.userId;
+    const initials = parsed.data.displayName.slice(0, 1).toUpperCase();
 
-  const current = db
-    .prepare('SELECT avatar_url, cover_url, cover_mime_type FROM users WHERE id = ?')
-    .get(userId) as
-    | { avatar_url: string | null; cover_url: string | null; cover_mime_type: string | null }
-    | undefined;
+    const current = await db.users.findOne({ _id: userId });
+    const nextAvatarUrl =
+      parsed.data.avatarUrl !== undefined ? parsed.data.avatarUrl : (current?.avatarUrl ?? null);
+    const nextCoverUrl =
+      parsed.data.coverUrl !== undefined ? parsed.data.coverUrl : (current?.coverUrl ?? null);
 
-  const nextAvatarUrl =
-    parsed.data.avatarUrl !== undefined ? parsed.data.avatarUrl : (current?.avatar_url ?? null);
-  const nextCoverUrl =
-    parsed.data.coverUrl !== undefined ? parsed.data.coverUrl : (current?.cover_url ?? null);
-
-  let nextCoverMimeType = current?.cover_mime_type ?? null;
-  if (parsed.data.coverUrl !== undefined) {
-    if (!nextCoverUrl) {
-      nextCoverMimeType = null;
-    } else if (nextCoverUrl.startsWith('/api/v1/media/')) {
-      const mediaId = nextCoverUrl.replace('/api/v1/media/', '');
-      const mediaRow = db
-        .prepare('SELECT mime_type FROM media_assets WHERE id = ? AND user_id = ?')
-        .get(mediaId, userId) as { mime_type: string } | undefined;
-      if (!mediaRow) {
-        res.status(400).json({ error: 'Selected cover media was not found.' });
-        return;
+    let nextCoverMimeType = current?.coverMimeType ?? null;
+    if (parsed.data.coverUrl !== undefined) {
+      if (!nextCoverUrl) {
+        nextCoverMimeType = null;
+      } else if (nextCoverUrl.startsWith('/api/v1/media/')) {
+        const mediaId = nextCoverUrl.replace('/api/v1/media/', '');
+        const mediaRow = await db.media_assets.findOne({ _id: mediaId, userId });
+        if (!mediaRow) {
+          res.status(400).json({ error: 'Selected cover media was not found.' });
+          return;
+        }
+        nextCoverMimeType = mediaRow.mimeType;
+      } else {
+        nextCoverMimeType = 'image/jpeg';
       }
-      nextCoverMimeType = mediaRow.mime_type;
+    }
+
+    const updateSet: Record<string, unknown> = {
+      displayName: parsed.data.displayName,
+      avatarInitials: initials,
+      bio: parsed.data.bio,
+      avatarUrl: nextAvatarUrl,
+      coverUrl: nextCoverUrl,
+      coverMimeType: nextCoverMimeType,
+    };
+    if (parsed.data.categoryLabel !== undefined) {
+      updateSet.categoryLabel = parsed.data.categoryLabel;
+    }
+    if (parsed.data.timezone !== undefined) {
+      updateSet.timezone = parsed.data.timezone;
+    }
+
+    await db.users.updateOne({ _id: userId }, { $set: updateSet });
+
+    const cleanupOldMedia = async (
+      oldUrl: string | null | undefined,
+      newUrl: string | null
+    ) => {
+      if (oldUrl && oldUrl !== newUrl && oldUrl.startsWith('/api/v1/media/')) {
+        const oldId = oldUrl.replace('/api/v1/media/', '');
+        await db.media_assets.deleteOne({ _id: oldId, userId });
+      }
+    };
+    if (parsed.data.avatarUrl !== undefined) {
+      await cleanupOldMedia(current?.avatarUrl, nextAvatarUrl);
+    }
+    if (parsed.data.coverUrl !== undefined) {
+      await cleanupOldMedia(current?.coverUrl, nextCoverUrl);
+    }
+
+    res.json({ profile: await getFullUserProfile(userId, userId) });
+  })
+);
+
+router.post(
+  '/follows/:userId',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const targetId = String(req.params.userId);
+    const viewerId = req.auth!.userId;
+    if (targetId === viewerId) {
+      res.status(400).json({ error: 'Cannot follow yourself.' });
+      return;
+    }
+
+    const db = await getCollections();
+    const followId = `${viewerId}__${targetId}`;
+    const existing = await db.follows.findOne({ _id: followId });
+
+    if (existing) {
+      await db.follows.deleteOne({ _id: followId });
     } else {
-      nextCoverMimeType = 'image/jpeg';
-    }
-  }
-
-  db.prepare(
-    `UPDATE users SET display_name = ?, avatar_initials = ?, bio = ?,
-                      avatar_url = ?, cover_url = ?, cover_mime_type = ?,
-                      category_label = COALESCE(?, category_label),
-                      timezone = COALESCE(?, timezone)
-     WHERE id = ?`
-  ).run(
-    parsed.data.displayName,
-    initials,
-    parsed.data.bio,
-    nextAvatarUrl,
-    nextCoverUrl,
-    nextCoverMimeType,
-    parsed.data.categoryLabel ?? null,
-    parsed.data.timezone ?? null,
-    userId
-  );
-
-  // Clean up superseded uploaded media assets owned by this user
-  const cleanupOldMedia = (oldUrl: string | null | undefined, newUrl: string | null) => {
-    if (oldUrl && oldUrl !== newUrl && oldUrl.startsWith('/api/v1/media/')) {
-      const oldId = oldUrl.replace('/api/v1/media/', '');
-      db.prepare('DELETE FROM media_assets WHERE id = ? AND user_id = ?').run(oldId, userId);
-    }
-  };
-  if (parsed.data.avatarUrl !== undefined) {
-    cleanupOldMedia(current?.avatar_url, nextAvatarUrl);
-  }
-  if (parsed.data.coverUrl !== undefined) {
-    cleanupOldMedia(current?.cover_url, nextCoverUrl);
-  }
-
-  res.json({ profile: getFullUserProfile(userId, userId) });
-});
-
-router.post('/follows/:userId', requireAuth, (req, res) => {
-  const targetId = String(req.params.userId);
-  const viewerId = req.auth!.userId;
-  if (targetId === viewerId) {
-    res.status(400).json({ error: 'Cannot follow yourself.' });
-    return;
-  }
-
-  const db = getDb();
-  const existing = db
-    .prepare('SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?')
-    .get(viewerId, targetId);
-
-  if (existing) {
-    db.prepare('DELETE FROM follows WHERE follower_id = ? AND following_id = ?').run(
-      viewerId,
-      targetId
-    );
-  } else {
-    withTransaction((tx) => {
-      tx.prepare('INSERT OR IGNORE INTO follows (follower_id, following_id) VALUES (?, ?)').run(
-        viewerId,
-        targetId
+      const nowIso = new Date().toISOString();
+      await db.follows.updateOne(
+        { _id: followId },
+        { $setOnInsert: { _id: followId, followerId: viewerId, followingId: targetId, createdAt: nowIso } },
+        { upsert: true }
       );
-      tx.prepare(
-        `INSERT INTO notifications (id, user_id, category, type, actor_id, title, body, target_route)
-         VALUES (?, ?, 'SOCIAL', 'FOLLOW', ?, ?, 'Started following your streak journey.', ?)`
-      ).run(
-        `n_${crypto.randomUUID().slice(0, 10)}`,
-        targetId,
-        viewerId,
-        `${req.auth!.displayName} followed you`,
-        `/profile/${req.auth!.username}`
-      );
-    });
-  }
-
-  res.json({ isFollowing: !existing });
-});
-
-router.post('/blocks/:userId', requireAuth, (req, res) => {
-  const targetId = String(req.params.userId);
-  const viewerId = req.auth!.userId;
-  const db = getDb();
-  const existing = db
-    .prepare('SELECT 1 FROM user_blocks WHERE blocker_id = ? AND blocked_id = ?')
-    .get(viewerId, targetId);
-  if (existing) {
-    db.prepare('DELETE FROM user_blocks WHERE blocker_id = ? AND blocked_id = ?').run(
-      viewerId,
-      targetId
-    );
-  } else {
-    db.prepare('INSERT OR IGNORE INTO user_blocks (blocker_id, blocked_id) VALUES (?, ?)').run(
-      viewerId,
-      targetId
-    );
-  }
-  res.json({ isBlocked: !existing });
-});
-
-router.post('/mutes/:userId', requireAuth, (req, res) => {
-  const targetId = String(req.params.userId);
-  const viewerId = req.auth!.userId;
-  const db = getDb();
-  const existing = db
-    .prepare('SELECT 1 FROM user_mutes WHERE muter_id = ? AND muted_id = ?')
-    .get(viewerId, targetId);
-  if (existing) {
-    db.prepare('DELETE FROM user_mutes WHERE muter_id = ? AND muted_id = ?').run(
-      viewerId,
-      targetId
-    );
-  } else {
-    db.prepare('INSERT OR IGNORE INTO user_mutes (muter_id, muted_id) VALUES (?, ?)').run(
-      viewerId,
-      targetId
-    );
-  }
-  res.json({ isMuted: !existing });
-});
-
-router.get('/explore', requireAuth, (req, res) => {
-  const q = String(req.query.q || '').trim().toLowerCase();
-  const db = getDb();
-  const viewerId = req.auth!.userId;
-
-  const allPosts = db
-    .prepare("SELECT id, hashtags_json, content FROM posts WHERE moderation_status = 'VISIBLE'")
-    .all() as { id: string; hashtags_json: string; content: string }[];
-
-  const tagCounts = new Map<string, number>([
-    ['#DailyMomentum', 18400],
-    ['#OOTD', 12800],
-    ['#BuildInPublic', 8200],
-  ]);
-
-  for (const p of allPosts) {
-    const tags = JSON.parse(p.hashtags_json || '[]') as string[];
-    for (const tag of tags) {
-      tagCounts.set(tag, (tagCounts.get(tag) ?? 0) + 1);
+      await db.notifications.insertOne({
+        _id: `n_${crypto.randomUUID().slice(0, 10)}`,
+        userId: targetId,
+        category: 'SOCIAL',
+        type: 'FOLLOW',
+        actorId: viewerId,
+        title: `${req.auth!.displayName} followed you`,
+        body: 'Started following your streak journey.',
+        invitationId: null,
+        invitationType: null,
+        targetRoute: `/profile/${req.auth!.username}`,
+        isRead: false,
+        createdAt: nowIso,
+      });
     }
-  }
 
-  const trendingTopics = Array.from(tagCounts.entries())
-    .sort((a, b) => b[1] - a[1])
-    .filter(([tag]) => (!q ? true : tag.toLowerCase().includes(q)))
-    .slice(0, 6)
-    .map(([tag, count], idx) => ({
-      rank: String(idx + 1).padStart(2, '0'),
-      tag,
-      postsLabel: count >= 1000 ? `${(count / 1000).toFixed(1)}K posts` : `${count} posts`,
-    }));
+    res.json({ isFollowing: !existing });
+  })
+);
 
-  const suggestedRaw = db
-    .prepare(
-      `SELECT id FROM users
-       WHERE id != ? AND status = 'ACTIVE'
-         AND (? = '' OR lower(username) LIKE ? OR lower(display_name) LIKE ? OR lower(category_label) LIKE ?)
-       ORDER BY followers_seed DESC LIMIT 12`
-    )
-    .all(viewerId, q, `%${q}%`, `%${q}%`, `%${q}%`) as { id: string }[];
-
-  const people = suggestedRaw
-    .map((r) => {
-      const summary = getPublicUserSummary(r.id);
-      if (!summary) return null;
-      const isFollowing = !!(
-        db
-          .prepare('SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?')
-          .get(viewerId, r.id)
+router.post(
+  '/blocks/:userId',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const targetId = String(req.params.userId);
+    const viewerId = req.auth!.userId;
+    const db = await getCollections();
+    const blockId = `${viewerId}__${targetId}`;
+    const existing = await db.user_blocks.findOne({ _id: blockId });
+    if (existing) {
+      await db.user_blocks.deleteOne({ _id: blockId });
+    } else {
+      await db.user_blocks.updateOne(
+        { _id: blockId },
+        {
+          $setOnInsert: {
+            _id: blockId,
+            blockerId: viewerId,
+            blockedId: targetId,
+            createdAt: new Date().toISOString(),
+          },
+        },
+        { upsert: true }
       );
-      return { ...summary, isFollowing };
-    })
-    .filter(Boolean);
+    }
+    res.json({ isBlocked: !existing });
+  })
+);
 
-  const matchingPosts = q
-    ? allPosts
-        .filter(
-          (p) =>
-            p.content.toLowerCase().includes(q) ||
-            p.hashtags_json.toLowerCase().includes(q)
-        )
-        .slice(0, 15)
-        .map((p) => hydratePostRow(p.id, viewerId))
-        .filter(Boolean)
-    : [];
+router.post(
+  '/mutes/:userId',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const targetId = String(req.params.userId);
+    const viewerId = req.auth!.userId;
+    const db = await getCollections();
+    const muteId = `${viewerId}__${targetId}`;
+    const existing = await db.user_mutes.findOne({ _id: muteId });
+    if (existing) {
+      await db.user_mutes.deleteOne({ _id: muteId });
+    } else {
+      await db.user_mutes.updateOne(
+        { _id: muteId },
+        {
+          $setOnInsert: {
+            _id: muteId,
+            muterId: viewerId,
+            mutedId: targetId,
+            createdAt: new Date().toISOString(),
+          },
+        },
+        { upsert: true }
+      );
+    }
+    res.json({ isMuted: !existing });
+  })
+);
 
-  res.json({ trendingTopics, people, matchingPosts });
-});
+router.get(
+  '/explore',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const q = String(req.query.q || '').trim().slice(0, 80);
+    const qLower = q.toLowerCase();
+    const db = await getCollections();
+    const viewerId = req.auth!.userId;
+
+    const allPosts = await db.posts.find({ moderationStatus: 'VISIBLE' }).toArray();
+
+    const tagCounts = new Map<string, number>([
+      ['#DailyMomentum', 18400],
+      ['#OOTD', 12800],
+      ['#BuildInPublic', 8200],
+    ]);
+
+    for (const p of allPosts) {
+      for (const tag of p.hashtags ?? []) {
+        tagCounts.set(tag, (tagCounts.get(tag) ?? 0) + 1);
+      }
+    }
+
+    const trendingTopics = Array.from(tagCounts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .filter(([tag]) => (!qLower ? true : tag.toLowerCase().includes(qLower)))
+      .slice(0, 6)
+      .map(([tag, count], idx) => ({
+        rank: String(idx + 1).padStart(2, '0'),
+        tag,
+        postsLabel: count >= 1000 ? `${(count / 1000).toFixed(1)}K posts` : `${count} posts`,
+      }));
+
+    const userFilter: Record<string, unknown> = {
+      _id: { $ne: viewerId },
+      status: 'ACTIVE',
+    };
+    if (q) {
+      const safeRegex = escapeMongoRegex(q);
+      userFilter.$or = [
+        { username: { $regex: safeRegex, $options: 'i' } },
+        { displayName: { $regex: safeRegex, $options: 'i' } },
+        { categoryLabel: { $regex: safeRegex, $options: 'i' } },
+      ];
+    }
+
+    const [suggestedUsers, viewerFollows] = await Promise.all([
+      db.users.find(userFilter).sort({ followersSeed: -1 }).limit(12).toArray(),
+      db.follows.find({ followerId: viewerId }).toArray(),
+    ]);
+    const followingSet = new Set(viewerFollows.map((f) => f.followingId));
+
+    const people = (
+      await Promise.all(
+        suggestedUsers.map(async (u) => {
+          const summary = await getPublicUserSummary(u._id);
+          if (!summary) return null;
+          return { ...summary, isFollowing: followingSet.has(u._id) };
+        })
+      )
+    ).filter(Boolean);
+
+    const matchingPosts = qLower
+      ? (
+          await Promise.all(
+            allPosts
+              .filter(
+                (p) =>
+                  p.content.toLowerCase().includes(qLower) ||
+                  p.hashtags.some((t) => t.toLowerCase().includes(qLower))
+              )
+              .slice(0, 15)
+              .map((p) => hydratePostRow(p._id, viewerId))
+          )
+        ).filter(Boolean)
+      : [];
+
+    res.json({ trendingTopics, people, matchingPosts });
+  })
+);
 
 export default router;

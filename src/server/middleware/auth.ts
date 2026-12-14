@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
-import type { NextFunction, Request, Response } from 'express';
-import { getDb } from '../db/database';
+import type { NextFunction, Request, RequestHandler, Response } from 'express';
+import { getCollections } from '../db/database';
 import { hasPermission } from '../core/rbac';
 import { signSessionToken, verifySessionToken } from '../core/telegramAuth';
 import { PermissionKey, RoleName } from '../../shared/types';
@@ -28,85 +28,86 @@ declare global {
   }
 }
 
-export function createSessionForUser(userId: string, authMethod: string): {
+export function asyncHandler(
+  fn: (req: Request, res: Response, next: NextFunction) => Promise<void> | void
+): RequestHandler {
+  return (req, res, next) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
+
+export async function createSessionForUser(
+  userId: string,
+  authMethod: string
+): Promise<{
   token: string;
   sessionId: string;
   expiresAt: string;
-} {
-  const db = getDb();
+}> {
+  const db = await getCollections();
   const sessionId = `ses_${crypto.randomUUID()}`;
   const expMs = Date.now() + 7 * 24 * 60 * 60 * 1000; // 7 days
   const expiresAt = new Date(expMs).toISOString();
 
-  db.prepare(
-    'INSERT INTO sessions (id, user_id, auth_method, expires_at) VALUES (?, ?, ?, ?)'
-  ).run(sessionId, userId, authMethod, expiresAt);
+  await db.sessions.insertOne({
+    _id: sessionId,
+    userId,
+    authMethod,
+    revoked: false,
+    expiresAt,
+    createdAt: new Date().toISOString(),
+  });
 
-  const token = signSessionToken({ sid: sessionId, uid: userId, exp: expMs }, RUNTIME_SESSION_SECRET);
+  const token = signSessionToken(
+    { sid: sessionId, uid: userId, exp: expMs },
+    RUNTIME_SESSION_SECRET
+  );
   return { token, sessionId, expiresAt };
 }
 
-export function resolveAuthFromHeader(authHeader: string | undefined): AuthenticatedContext | null {
+export async function resolveAuthFromHeader(
+  authHeader: string | undefined
+): Promise<AuthenticatedContext | null> {
   if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
   const token = authHeader.slice(7).trim();
   const payload = verifySessionToken(token, RUNTIME_SESSION_SECRET);
   if (!payload) return null;
 
-  const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT s.id as session_id, s.revoked, s.expires_at,
-              u.id as user_id, u.username, u.display_name, u.role, u.status, u.timezone
-       FROM sessions s
-       JOIN users u ON u.id = s.user_id
-       WHERE s.id = ? AND u.id = ?`
-    )
-    .get(payload.sid, payload.uid) as
-    | {
-        session_id: string;
-        revoked: number;
-        expires_at: string;
-        user_id: string;
-        username: string;
-        display_name: string;
-        role: RoleName;
-        status: 'ACTIVE' | 'SUSPENDED' | 'BANNED';
-        timezone: string;
-      }
-    | undefined;
-
-  if (!row || row.revoked === 1 || new Date(row.expires_at).getTime() <= Date.now()) {
+  const db = await getCollections();
+  const session = await db.sessions.findOne({ _id: payload.sid, userId: payload.uid });
+  if (!session || session.revoked || new Date(session.expiresAt).getTime() <= Date.now()) {
     return null;
   }
 
-  const rolePerms = db
-    .prepare('SELECT permission FROM role_permissions WHERE role = ?')
-    .all(row.role) as { permission: PermissionKey }[];
-  const customPerms = db
-    .prepare('SELECT permission FROM user_custom_permissions WHERE user_id = ?')
-    .all(row.user_id) as { permission: PermissionKey }[];
+  const user = await db.users.findOne({ _id: payload.uid });
+  if (!user) return null;
+
+  const [rolePermDoc, customPermDoc] = await Promise.all([
+    db.role_permissions.findOne({ _id: user.role }),
+    db.user_custom_permissions.findOne({ _id: user._id }),
+  ]);
 
   const mergedPerms = Array.from(
     new Set<PermissionKey>([
-      ...rolePerms.map((r) => r.permission),
-      ...customPerms.map((c) => c.permission),
+      ...(rolePermDoc?.permissions ?? []),
+      ...(customPermDoc?.permissions ?? []),
     ])
   );
 
   return {
-    sessionId: row.session_id,
-    userId: row.user_id,
-    username: row.username,
-    displayName: row.display_name,
-    role: row.role,
+    sessionId: session._id,
+    userId: user._id,
+    username: user.username,
+    displayName: user.displayName,
+    role: user.role,
     permissions: mergedPerms,
-    timezone: row.timezone || 'UTC',
-    status: row.status,
+    timezone: user.timezone || 'UTC',
+    status: user.status,
   };
 }
 
-export function requireAuth(req: Request, res: Response, next: NextFunction): void {
-  const ctx = resolveAuthFromHeader(req.headers.authorization);
+export const requireAuth: RequestHandler = asyncHandler(async (req, res, next) => {
+  const ctx = await resolveAuthFromHeader(req.headers.authorization);
   if (!ctx) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
@@ -117,7 +118,7 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
   }
   req.auth = ctx;
   next();
-}
+});
 
 export function requireActiveAccount(req: Request, res: Response, next: NextFunction): void {
   if (!req.auth) {
@@ -125,7 +126,9 @@ export function requireActiveAccount(req: Request, res: Response, next: NextFunc
     return;
   }
   if (req.auth.status === 'SUSPENDED') {
-    res.status(403).json({ error: 'Account is currently suspended from posting or transactions.' });
+    res
+      .status(403)
+      .json({ error: 'Account is currently suspended from posting or transactions.' });
     return;
   }
   next();
@@ -159,7 +162,7 @@ export function requireElevatedStaff(req: Request, res: Response, next: NextFunc
 
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 
-export function rateLimit(maxRequests: number, windowMs: number) {
+export function rateLimit(maxRequests: number, windowMs: number): RequestHandler {
   return (req: Request, res: Response, next: NextFunction): void => {
     const key = `${req.auth?.userId ?? req.ip ?? 'anon'}:${req.baseUrl}${req.path}`;
     const now = Date.now();

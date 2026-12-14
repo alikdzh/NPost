@@ -1,277 +1,211 @@
-import { getDb } from './database';
-import type { PostDTO, PublicUserSummary, RoleName, UserProfileDTO } from '../../shared/types';
+import { getCollections } from './database';
+import type { PostDTO, PublicUserSummary, UserProfileDTO } from '../../shared/types';
 
-export function getPublicUserSummary(userId: string): PublicUserSummary | null {
-  const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT u.id, u.username, u.display_name, u.avatar_initials, u.avatar_color,
-              COALESCE(u.avatar_url, u.telegram_photo_url) as avatar_url,
-              u.role, u.telegram_verified, u.bio, u.category_label,
-              EXISTS(
-                SELECT 1 FROM premium_subscriptions ps
-                WHERE ps.user_id = u.id AND ps.status = 'ACTIVE' AND ps.expires_at > datetime('now')
-              ) as is_premium
-       FROM users u WHERE u.id = ?`
-    )
-    .get(userId) as
-    | {
-        id: string;
-        username: string;
-        display_name: string;
-        avatar_initials: string;
-        avatar_color: string;
-        avatar_url: string | null;
-        role: RoleName;
-        telegram_verified: number;
-        bio: string;
-        category_label: string;
-        is_premium: number;
-      }
-    | undefined;
+export async function getPublicUserSummary(userId: string): Promise<PublicUserSummary | null> {
+  const db = await getCollections();
+  const u = await db.users.findOne({ _id: userId });
+  if (!u) return null;
 
-  if (!row) return null;
+  const nowIso = new Date().toISOString();
+  const activePremium = await db.premium_subscriptions.findOne({
+    userId: u._id,
+    status: 'ACTIVE',
+    expiresAt: { $gt: nowIso },
+  });
+
   return {
-    id: row.id,
-    username: row.username,
-    displayName: row.display_name,
-    avatarInitials: row.avatar_initials,
-    avatarColor: row.avatar_color,
-    avatarUrl: row.avatar_url,
-    role: row.role,
-    telegramVerified: row.telegram_verified === 1,
-    isPremium: row.is_premium === 1,
-    bio: row.bio,
-    categoryLabel: row.category_label,
+    id: u._id,
+    username: u.username,
+    displayName: u.displayName,
+    avatarInitials: u.avatarInitials,
+    avatarColor: u.avatarColor,
+    avatarUrl: u.avatarUrl ?? u.telegramPhotoUrl ?? null,
+    role: u.role,
+    telegramVerified: u.telegramVerified,
+    isPremium: Boolean(activePremium),
+    bio: u.bio,
+    categoryLabel: u.categoryLabel,
   };
 }
 
-export function getFullUserProfile(targetUserId: string, viewerId: string): UserProfileDTO | null {
-  const db = getDb();
-  const u = db
-    .prepare(
-      `SELECT u.*,
-              EXISTS(
-                SELECT 1 FROM premium_subscriptions ps
-                WHERE ps.user_id = u.id AND ps.status = 'ACTIVE' AND ps.expires_at > datetime('now')
-              ) as is_premium
-       FROM users u WHERE u.id = ?`
-    )
-    .get(targetUserId) as Record<string, unknown> | undefined;
-
+export async function getFullUserProfile(
+  targetUserId: string,
+  viewerId: string
+): Promise<UserProfileDTO | null> {
+  const db = await getCollections();
+  const u = await db.users.findOne({ _id: targetUserId });
   if (!u) return null;
 
-  const followersDb = (
-    db.prepare('SELECT COUNT(*) as c FROM follows WHERE following_id = ?').get(targetUserId) as {
-      c: number;
-    }
-  ).c;
-  const followingDb = (
-    db.prepare('SELECT COUNT(*) as c FROM follows WHERE follower_id = ?').get(targetUserId) as {
-      c: number;
-    }
-  ).c;
-  const postsCount = (
-    db
-      .prepare("SELECT COUNT(*) as c FROM posts WHERE author_id = ? AND moderation_status = 'VISIBLE'")
-      .get(targetUserId) as { c: number }
-  ).c;
+  const nowIso = new Date().toISOString();
+  const [
+    activePremium,
+    followersDb,
+    followingDb,
+    postsCount,
+    isFollowingDoc,
+    isBlockedDoc,
+    isMutedDoc,
+    friendRows,
+    coupleRows,
+    memberRows,
+    achievements,
+    unlockedRows,
+  ] = await Promise.all([
+    db.premium_subscriptions.findOne({
+      userId: u._id,
+      status: 'ACTIVE',
+      expiresAt: { $gt: nowIso },
+    }),
+    db.follows.countDocuments({ followingId: targetUserId }),
+    db.follows.countDocuments({ followerId: targetUserId }),
+    db.posts.countDocuments({ authorId: targetUserId, moderationStatus: 'VISIBLE' }),
+    db.follows.findOne({ followerId: viewerId, followingId: targetUserId }),
+    db.user_blocks.findOne({ blockerId: viewerId, blockedId: targetUserId }),
+    db.user_mutes.findOne({ muterId: viewerId, mutedId: targetUserId }),
+    db.friend_streaks
+      .find({ $or: [{ userAId: targetUserId }, { userBId: targetUserId }] })
+      .toArray(),
+    db.couple_streaks
+      .find({ $or: [{ userAId: targetUserId }, { userBId: targetUserId }] })
+      .toArray(),
+    db.group_members.find({ userId: targetUserId }).toArray(),
+    db.achievements.find({ enabled: true }).sort({ rewardCoins: -1 }).toArray(),
+    db.user_achievements.find({ userId: targetUserId }).toArray(),
+  ]);
 
-  const isFollowing = !!(
-    db
-      .prepare('SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?')
-      .get(viewerId, targetUserId)
-  );
-  const isBlocked = !!(
-    db
-      .prepare('SELECT 1 FROM user_blocks WHERE blocker_id = ? AND blocked_id = ?')
-      .get(viewerId, targetUserId)
-  );
-  const isMuted = !!(
-    db
-      .prepare('SELECT 1 FROM user_mutes WHERE muter_id = ? AND muted_id = ?')
-      .get(viewerId, targetUserId)
-  );
+  const friendMax = friendRows.reduce((max, r) => Math.max(max, r.currentDays), 0);
+  const coupleMax = coupleRows.reduce((max, r) => Math.max(max, r.currentDays), 0);
 
-  const friendMax = (
-    db
-      .prepare(
-        'SELECT COALESCE(MAX(current_days), 0) as d FROM friend_streaks WHERE user_a_id = ? OR user_b_id = ?'
-      )
-      .get(targetUserId, targetUserId) as { d: number }
-  ).d;
-  const coupleMax = (
-    db
-      .prepare(
-        'SELECT COALESCE(MAX(current_days), 0) as d FROM couple_streaks WHERE user_a_id = ? OR user_b_id = ?'
-      )
-      .get(targetUserId, targetUserId) as { d: number }
-  ).d;
-  const groupMax = (
-    db
-      .prepare(
-        `SELECT COALESCE(MAX(gs.current_days), 0) as d
-         FROM group_members gm JOIN group_streaks gs ON gs.id = gm.group_id
-         WHERE gm.user_id = ?`
-      )
-      .get(targetUserId) as { d: number }
-  ).d;
+  let groupMax = 0;
+  if (memberRows.length > 0) {
+    const groupIds = memberRows.map((m) => m.groupId);
+    const groups = await db.group_streaks.find({ _id: { $in: groupIds } }).toArray();
+    groupMax = groups.reduce((max, g) => Math.max(max, g.currentDays), 0);
+  }
 
-  const achievements = db
-    .prepare(
-      `SELECT a.id, a.code, a.title, a.description, a.icon, a.reward_coins,
-              ua.unlocked_at
-       FROM achievements a
-       LEFT JOIN user_achievements ua ON ua.achievement_id = a.id AND ua.user_id = ?
-       WHERE a.enabled = 1
-       ORDER BY ua.unlocked_at DESC, a.reward_coins DESC`
-    )
-    .all(targetUserId) as {
-    id: string;
-    code: string;
-    title: string;
-    description: string;
-    icon: string;
-    reward_coins: number;
-    unlocked_at: string | null;
-  }[];
+  const unlockedMap = new Map(unlockedRows.map((ua) => [ua.achievementId, ua.unlockedAt]));
+
+  const achievementDtos = achievements
+    .map((a) => {
+      const unlockedAt = unlockedMap.get(a._id) ?? null;
+      return {
+        id: a._id,
+        code: a.code,
+        title: a.title,
+        description: a.description,
+        icon: a.icon,
+        rewardCoins: a.rewardCoins,
+        unlocked: Boolean(unlockedAt),
+        unlockedAt,
+      };
+    })
+    .sort((a, b) => {
+      if (a.unlocked !== b.unlocked) return a.unlocked ? -1 : 1;
+      if (a.unlockedAt && b.unlockedAt && a.unlockedAt !== b.unlockedAt) {
+        return b.unlockedAt.localeCompare(a.unlockedAt);
+      }
+      return b.rewardCoins - a.rewardCoins;
+    });
 
   return {
-    id: String(u.id),
-    telegramId: String(u.telegram_id),
-    username: String(u.username),
-    displayName: String(u.display_name),
-    avatarInitials: String(u.avatar_initials),
-    avatarColor: String(u.avatar_color),
-    avatarUrl: ((u.avatar_url as string | null) ?? (u.telegram_photo_url as string | null)) ?? null,
-    telegramPhotoUrl: (u.telegram_photo_url as string | null) ?? null,
-    coverUrl: (u.cover_url as string | null) ?? null,
-    coverMimeType: (u.cover_mime_type as string | null) ?? null,
-    coverGradient: String(u.cover_gradient),
-    role: u.role as RoleName,
-    telegramVerified: Number(u.telegram_verified) === 1,
-    telegramConnected: Number(u.telegram_connected) === 1,
-    isPremium: Number(u.is_premium) === 1,
-    bio: String(u.bio),
-    categoryLabel: String(u.category_label),
-    followersCount: Number(u.followers_seed) + followersDb,
-    followingCount: Number(u.following_seed) + followingDb,
+    id: u._id,
+    telegramId: u.telegramId,
+    username: u.username,
+    displayName: u.displayName,
+    avatarInitials: u.avatarInitials,
+    avatarColor: u.avatarColor,
+    avatarUrl: u.avatarUrl ?? u.telegramPhotoUrl ?? null,
+    telegramPhotoUrl: u.telegramPhotoUrl ?? null,
+    coverUrl: u.coverUrl ?? null,
+    coverMimeType: u.coverMimeType ?? null,
+    coverGradient: u.coverGradient,
+    role: u.role,
+    telegramVerified: u.telegramVerified,
+    telegramConnected: u.telegramConnected,
+    isPremium: Boolean(activePremium),
+    bio: u.bio,
+    categoryLabel: u.categoryLabel,
+    followersCount: u.followersSeed + followersDb,
+    followingCount: u.followingSeed + followingDb,
     postsCount,
-    isFollowing,
-    isBlocked,
-    isMuted,
+    isFollowing: Boolean(isFollowingDoc),
+    isBlocked: Boolean(isBlockedDoc),
+    isMuted: Boolean(isMutedDoc),
     streakStats: {
-      currentDays: Number(u.current_streak_days),
-      totalStreak: Number(u.total_streak_days),
-      longestStreak: Number(u.longest_streak_days),
+      currentDays: u.currentStreakDays,
+      totalStreak: u.totalStreakDays,
+      longestStreak: u.longestStreakDays,
       friendDays: friendMax,
       coupleDays: coupleMax,
       groupDays: groupMax,
     },
-    achievements: achievements.map((a) => ({
-      id: a.id,
-      code: a.code,
-      title: a.title,
-      description: a.description,
-      icon: a.icon,
-      rewardCoins: a.reward_coins,
-      unlocked: Boolean(a.unlocked_at),
-      unlockedAt: a.unlocked_at,
-    })),
-    status: u.status as 'ACTIVE' | 'SUSPENDED' | 'BANNED',
-    timezone: String(u.timezone),
-    createdAt: String(u.created_at),
+    achievements: achievementDtos,
+    status: u.status,
+    timezone: u.timezone,
+    createdAt: u.createdAt,
   };
 }
 
-export function hydratePostRow(postId: string, viewerId: string): PostDTO | null {
-  const db = getDb();
-  const row = db.prepare('SELECT * FROM posts WHERE id = ?').get(postId) as
-    | {
-        id: string;
-        author_id: string;
-        content: string;
-        hashtags_json: string;
-        media_urls_json: string;
-        reply_policy: 'EVERYONE' | 'FOLLOWERS' | 'MENTIONED';
-        quoted_post_id: string | null;
-        views_count: number;
-        moderation_status: 'VISIBLE' | 'HIDDEN' | 'REMOVED';
-        created_at: string;
-      }
-    | undefined;
-
+export async function hydratePostRow(postId: string, viewerId: string): Promise<PostDTO | null> {
+  const db = await getCollections();
+  const row = await db.posts.findOne({ _id: postId });
   if (!row) return null;
-  const author = getPublicUserSummary(row.author_id);
+
+  const author = await getPublicUserSummary(row.authorId);
   if (!author) return null;
 
-  const likesCount = (
-    db.prepare('SELECT COUNT(*) as c FROM post_likes WHERE post_id = ?').get(row.id) as { c: number }
-  ).c;
-  const repostsCount = (
-    db
-      .prepare('SELECT COUNT(*) as c FROM post_reposts WHERE post_id = ? AND is_stitch = 0')
-      .get(row.id) as { c: number }
-  ).c;
-  const stitchCount = (
-    db
-      .prepare('SELECT COUNT(*) as c FROM post_reposts WHERE post_id = ? AND is_stitch = 1')
-      .get(row.id) as { c: number }
-  ).c;
-  const commentsCount = (
-    db
-      .prepare("SELECT COUNT(*) as c FROM comments WHERE post_id = ? AND moderation_status = 'VISIBLE'")
-      .get(row.id) as { c: number }
-  ).c;
-
-  const isLiked = !!(
-    db.prepare('SELECT 1 FROM post_likes WHERE user_id = ? AND post_id = ?').get(viewerId, row.id)
-  );
-  const isReposted = !!(
-    db.prepare('SELECT 1 FROM post_reposts WHERE user_id = ? AND post_id = ?').get(viewerId, row.id)
-  );
-  const isSaved = !!(
-    db.prepare('SELECT 1 FROM saved_posts WHERE user_id = ? AND post_id = ?').get(viewerId, row.id)
-  );
+  const [
+    likesCount,
+    repostsCount,
+    stitchCount,
+    commentsCount,
+    isLikedDoc,
+    isRepostedDoc,
+    isSavedDoc,
+  ] = await Promise.all([
+    db.post_likes.countDocuments({ postId: row._id }),
+    db.post_reposts.countDocuments({ postId: row._id, isStitch: false }),
+    db.post_reposts.countDocuments({ postId: row._id, isStitch: true }),
+    db.comments.countDocuments({ postId: row._id, moderationStatus: 'VISIBLE' }),
+    db.post_likes.findOne({ userId: viewerId, postId: row._id }),
+    db.post_reposts.findOne({ userId: viewerId, postId: row._id }),
+    db.saved_posts.findOne({ userId: viewerId, postId: row._id }),
+  ]);
 
   let quotedPost: PostDTO['quotedPost'] = null;
-  if (row.quoted_post_id) {
-    const qp = db
-      .prepare("SELECT id, author_id, content, hashtags_json, created_at FROM posts WHERE id = ? AND moderation_status = 'VISIBLE'")
-      .get(row.quoted_post_id) as
-      | { id: string; author_id: string; content: string; hashtags_json: string; created_at: string }
-      | undefined;
+  if (row.quotedPostId) {
+    const qp = await db.posts.findOne({ _id: row.quotedPostId, moderationStatus: 'VISIBLE' });
     if (qp) {
-      const qAuthor = getPublicUserSummary(qp.author_id);
+      const qAuthor = await getPublicUserSummary(qp.authorId);
       if (qAuthor) {
         quotedPost = {
-          id: qp.id,
+          id: qp._id,
           author: qAuthor,
           content: qp.content,
-          hashtags: JSON.parse(qp.hashtags_json || '[]') as string[],
-          createdAt: qp.created_at,
+          hashtags: qp.hashtags ?? [],
+          createdAt: qp.createdAt,
         };
       }
     }
   }
 
   return {
-    id: row.id,
+    id: row._id,
     author,
     content: row.content,
-    hashtags: JSON.parse(row.hashtags_json || '[]') as string[],
-    mediaUrls: JSON.parse(row.media_urls_json || '[]') as string[],
-    replyPolicy: row.reply_policy,
-    viewsCount: row.views_count,
+    hashtags: row.hashtags ?? [],
+    mediaUrls: row.mediaUrls ?? [],
+    replyPolicy: row.replyPolicy,
+    viewsCount: row.viewsCount,
     repostsCount,
     stitchCount,
     likesCount,
     commentsCount,
-    isLiked,
-    isReposted,
-    isSaved,
+    isLiked: Boolean(isLikedDoc),
+    isReposted: Boolean(isRepostedDoc),
+    isSaved: Boolean(isSavedDoc),
     quotedPost,
-    moderationStatus: row.moderation_status,
-    createdAt: row.created_at,
+    moderationStatus: row.moderationStatus,
+    createdAt: row.createdAt,
   };
 }
