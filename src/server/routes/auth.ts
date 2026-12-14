@@ -312,11 +312,18 @@ const ROLE_ORDER: Record<RoleName, number> = {
 router.get(
   '/preview-accounts',
   asyncHandler(async (_req, res) => {
+    const db = await getCollections();
+    const botSetting = await db.platform_settings.findOne({ _id: 'bot_username' });
+    const botUsername =
+      (process.env.TELEGRAM_BOT_USERNAME || '').trim().replace(/^@/, '') ||
+      botSetting?.value ||
+      'NPostOfficialBot';
+
     if (process.env.ALLOW_PREVIEW_AUTH === 'false') {
-      res.json({ accounts: [] });
+      res.json({ accounts: [], previewEnabled: false, botUsername });
       return;
     }
-    const db = await getCollections();
+
     const users = await db.users.find().toArray();
     const accounts = users
       .sort((a, b) => {
@@ -334,7 +341,7 @@ router.get(
         role: u.role,
         telegramVerified: u.telegramVerified ? 1 : 0,
       }));
-    res.json({ accounts });
+    res.json({ accounts, previewEnabled: true, botUsername });
   })
 );
 

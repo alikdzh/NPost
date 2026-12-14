@@ -34,8 +34,16 @@ import {
 } from './screens/admin/AdminGovernanceViews';
 
 export default function App() {
-  const { bootAuth, isBooting, authError, route, navigate, setUnreadNotifications } =
-    useNPostStore();
+  const {
+    bootAuth,
+    isBooting,
+    authError,
+    previewDisabled,
+    botUsername,
+    route,
+    navigate,
+    setUnreadNotifications,
+  } = useNPostStore();
 
   useEffect(() => {
     bootAuth();
@@ -90,12 +98,28 @@ export default function App() {
     return (
       <div className="min-h-screen bg-[#09080F] text-white flex items-center justify-center p-6">
         <div className="npost-card rounded-3xl p-6 max-w-sm text-center space-y-3">
-          <h1 className="font-display text-lg font-bold">Session Verification Failed</h1>
-          <p className="text-xs text-[#A5A0B5]">{authError}</p>
+          <h1 className="font-display text-lg font-bold">
+            {previewDisabled ? 'Open in Telegram Mini App' : 'Session Verification Failed'}
+          </h1>
+          <p className="text-xs text-[#A5A0B5] leading-relaxed">{authError}</p>
+          {previewDisabled && (
+            <a
+              href={`https://t.me/${botUsername}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="block w-full py-3 rounded-xl npost-gradient text-xs font-semibold text-white"
+            >
+              Open @{botUsername} in Telegram
+            </a>
+          )}
           <button
             type="button"
             onClick={() => bootAuth()}
-            className="w-full py-3 rounded-xl npost-gradient text-xs font-semibold text-white"
+            className={`w-full py-3 rounded-xl text-xs font-semibold ${
+              previewDisabled
+                ? 'bg-[#211B32] text-[#A5A0B5] border border-white/10'
+                : 'npost-gradient text-white'
+            }`}
           >
             Retry Connection
           </button>

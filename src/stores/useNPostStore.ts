@@ -30,6 +30,8 @@ interface NPostState {
   previewAccounts: PreviewAccountOption[];
   isBooting: boolean;
   authError: string | null;
+  previewDisabled: boolean;
+  botUsername: string;
   route: string;
   history: string[];
   unreadNotifications: number;
@@ -59,6 +61,8 @@ export const useNPostStore = create<NPostState>((set, get) => ({
   previewAccounts: [],
   isBooting: true,
   authError: null,
+  previewDisabled: false,
+  botUsername: 'NPostOfficialBot',
   route: normalizeInitialRoute(),
   history: ['/home'],
   unreadNotifications: 0,
@@ -66,16 +70,23 @@ export const useNPostStore = create<NPostState>((set, get) => ({
   toast: null,
 
   bootAuth: async () => {
-    set({ isBooting: true, authError: null });
+    set({ isBooting: true, authError: null, previewDisabled: false });
     try {
       const tg = getTelegramWebApp();
       tg?.ready?.();
       tg?.expand?.();
 
-      const previewRes = await apiFetch<{ accounts: PreviewAccountOption[] }>(
-        '/api/v1/auth/preview-accounts'
-      ).catch(() => ({ accounts: [] }));
+      const previewRes = await apiFetch<{
+        accounts: PreviewAccountOption[];
+        previewEnabled?: boolean;
+        botUsername?: string;
+      }>('/api/v1/auth/preview-accounts').catch(() => ({
+        accounts: [] as PreviewAccountOption[],
+        previewEnabled: true,
+        botUsername: 'NPostOfficialBot',
+      }));
 
+      const botUsername = previewRes.botUsername || 'NPostOfficialBot';
       const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
       let sessionData: {
         token: string;
@@ -90,6 +101,14 @@ export const useNPostStore = create<NPostState>((set, get) => ({
           method: 'POST',
           body: JSON.stringify({ initData, timezone: tz }),
         });
+      } else if (previewRes.previewEnabled === false) {
+        set({
+          isBooting: false,
+          previewDisabled: true,
+          botUsername,
+          authError: `Open NPost from @${botUsername} inside Telegram to sign in. Browser preview login is currently disabled (ALLOW_PREVIEW_AUTH=false).`,
+        });
+        return;
       } else {
         sessionData = await apiFetch('/api/v1/auth/preview', {
           method: 'POST',
@@ -108,6 +127,7 @@ export const useNPostStore = create<NPostState>((set, get) => ({
         permissions: sessionData.permissions ?? [],
         authMode: sessionData.authMode,
         previewAccounts: previewRes.accounts ?? [],
+        botUsername,
         unreadNotifications: notifRes.unreadCount ?? 0,
         isBooting: false,
       });
