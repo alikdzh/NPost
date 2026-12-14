@@ -46,6 +46,17 @@ test('resolveMongoConfig reads MONGODB_URI and MONGODB_DB_NAME with safe default
   });
   assert.equal(uriPathDb.mode, 'mongodb');
   assert.equal(uriPathDb.dbName, 'NPostdb');
+
+  const quotedEnv = resolveMongoConfig({
+    MONGODB_URI: '"mongodb+srv://npost_user:StrongPass123@normies.tnvgks3.mongodb.net/"',
+    MONGODB_DB_NAME: "'NPostdb'",
+  });
+  assert.equal(quotedEnv.mode, 'mongodb');
+  assert.equal(quotedEnv.dbName, 'NPostdb');
+  assert.equal(
+    quotedEnv.uri,
+    'mongodb+srv://npost_user:StrongPass123@normies.tnvgks3.mongodb.net/'
+  );
 });
 
 test('extractCaseConflictDbName parses existing database casing from MongoServerError', () => {

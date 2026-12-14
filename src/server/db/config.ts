@@ -26,8 +26,8 @@ function extractUriDbName(uri: string): string | null {
 }
 
 export function resolveMongoConfig(env: NodeJS.ProcessEnv = process.env): MongoRuntimeConfig {
-  const rawUri = (env.MONGODB_URI || '').trim();
-  const rawDbName = (env.MONGODB_DB_NAME || '').trim();
+  const rawUri = (env.MONGODB_URI || '').trim().replace(/^["']|["']$/g, '').trim();
+  const rawDbName = (env.MONGODB_DB_NAME || '').trim().replace(/^["']|["']$/g, '').trim();
 
   if (!rawUri) {
     return { mode: 'sqlite-fallback', uri: null, dbName: rawDbName || 'npost' };

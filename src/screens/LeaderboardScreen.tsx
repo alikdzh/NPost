@@ -16,10 +16,12 @@ export function LeaderboardScreen() {
   const loadBoard = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await apiFetch<{ entries: LeaderboardEntryDTO[] }>(
+      const res = await apiFetch<{ entries?: LeaderboardEntryDTO[] }>(
         `/api/v1/leaderboard?category=${category}&period=${period}`
       );
-      setEntries(res.entries);
+      setEntries(Array.isArray(res.entries) ? res.entries : []);
+    } catch {
+      // Ignore transient errors
     } finally {
       setLoading(false);
     }

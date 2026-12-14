@@ -37,16 +37,20 @@ export function ProfileScreen({ username }: { username?: string }) {
     setLoading(true);
     try {
       const res = await apiFetch<{
-        profile: UserProfileDTO;
-        posts: PostDTO[];
-        likedPosts: PostDTO[];
-        replies: { id: string; content: string; createdAt: string; postId: string; postContent: string }[];
+        profile?: UserProfileDTO;
+        posts?: PostDTO[];
+        likedPosts?: PostDTO[];
+        replies?: { id: string; content: string; createdAt: string; postId: string; postContent: string }[];
       }>(`/api/v1/profiles/${encodeURIComponent(targetHandle)}`);
+      if (!res.profile) {
+        setProfile(null);
+        return;
+      }
       setProfile(res.profile);
-      setPosts(res.posts);
-      setLikedPosts(res.likedPosts);
-      setReplies(res.replies);
-      setEditName(res.profile.displayName);
+      setPosts(Array.isArray(res.posts) ? res.posts : []);
+      setLikedPosts(Array.isArray(res.likedPosts) ? res.likedPosts : []);
+      setReplies(Array.isArray(res.replies) ? res.replies : []);
+      setEditName(res.profile.displayName || '');
       setEditBio(res.profile.bio || '');
       setEditAvatarUrl(
         res.profile.avatarUrl && res.profile.avatarUrl !== res.profile.telegramPhotoUrl
@@ -55,6 +59,8 @@ export function ProfileScreen({ username }: { username?: string }) {
       );
       setEditCoverUrl(res.profile.coverUrl ?? null);
       setEditCoverMimeType(res.profile.coverMimeType ?? null);
+    } catch {
+      setProfile(null);
     } finally {
       setLoading(false);
     }

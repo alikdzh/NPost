@@ -9,21 +9,26 @@ import { PostCard } from '../components/posts/PostCard';
 type FeedTab = 'for_you' | 'following' | 'trending';
 
 export function HomeScreen() {
-  const { navigate } = useNPostStore();
+  const { navigate, showToast } = useNPostStore();
   const [tab, setTab] = useState<FeedTab>('for_you');
   const [posts, setPosts] = useState<PostDTO[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [feedError, setFeedError] = useState<string | null>(null);
 
   const loadFeed = useCallback(async (selectedTab: FeedTab) => {
     setLoading(true);
+    setFeedError(null);
     try {
-      const res = await apiFetch<{ posts: PostDTO[]; nextCursor: string | null }>(
+      const res = await apiFetch<{ posts?: PostDTO[]; nextCursor?: string | null }>(
         `/api/v1/posts?feed=${selectedTab}&limit=15`
       );
-      setPosts(res.posts);
-      setNextCursor(res.nextCursor);
+      setPosts(Array.isArray(res.posts) ? res.posts : []);
+      setNextCursor(res.nextCursor ?? null);
+    } catch (err) {
+      setPosts((prev) => (Array.isArray(prev) ? prev : []));
+      setFeedError(err instanceof Error ? err.message : 'Unable to load feed.');
     } finally {
       setLoading(false);
     }
@@ -37,19 +42,26 @@ export function HomeScreen() {
     if (!nextCursor || loadingMore) return;
     setLoadingMore(true);
     try {
-      const res = await apiFetch<{ posts: PostDTO[]; nextCursor: string | null }>(
+      const res = await apiFetch<{ posts?: PostDTO[]; nextCursor?: string | null }>(
         `/api/v1/posts?feed=${tab}&cursor=${encodeURIComponent(nextCursor)}&limit=15`
       );
-      setPosts((prev) => [...prev, ...res.posts]);
-      setNextCursor(res.nextCursor);
+      const more = Array.isArray(res.posts) ? res.posts : [];
+      setPosts((prev) => [...(Array.isArray(prev) ? prev : []), ...more]);
+      setNextCursor(res.nextCursor ?? null);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to load more posts.', 'error');
     } finally {
       setLoadingMore(false);
     }
   };
 
   const handleUpdatePost = (updated: PostDTO) => {
-    setPosts((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+    setPosts((prev) =>
+      (Array.isArray(prev) ? prev : []).map((p) => (p.id === updated.id ? updated : p))
+    );
   };
+
+  const safePosts = Array.isArray(posts) ? posts : [];
 
   return (
     <AppShell>
@@ -95,7 +107,7 @@ export function HomeScreen() {
       </div>
 
       {/* Feed Content */}
-      {loading && posts.length === 0 ? (
+      {loading && safePosts.length === 0 ? (
         <div className="p-4 space-y-4">
           {[1, 2, 3].map((i) => (
             <div key={i} className="rounded-2xl bg-[#181525] p-4 animate-pulse space-y-3">
@@ -111,7 +123,19 @@ export function HomeScreen() {
             </div>
           ))}
         </div>
-      ) : posts.length === 0 ? (
+      ) : feedError && safePosts.length === 0 ? (
+        <div className="px-6 py-16 text-center space-y-3">
+          <p className="font-display text-base font-semibold text-white">Unable to load feed</p>
+          <p className="text-sm text-[#A5A0B5] max-w-sm mx-auto">{feedError}</p>
+          <button
+            type="button"
+            onClick={() => loadFeed(tab)}
+            className="mt-2 px-5 py-2.5 rounded-xl npost-gradient text-xs font-semibold text-white min-h-[40px]"
+          >
+            Retry
+          </button>
+        </div>
+      ) : safePosts.length === 0 ? (
         <div className="px-6 py-16 text-center space-y-3">
           <p className="font-display text-base font-semibold text-white">No moments here yet</p>
           <p className="text-sm text-[#A5A0B5]">
@@ -129,7 +153,7 @@ export function HomeScreen() {
         </div>
       ) : (
         <div>
-          {posts.map((post) => (
+          {safePosts.map((post) => (
             <PostCard key={post.id} post={post} onUpdate={handleUpdatePost} />
           ))}
 

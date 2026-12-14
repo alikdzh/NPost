@@ -19,11 +19,11 @@ export function PostDetailScreen({ postId }: { postId: string }) {
   const loadPost = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await apiFetch<{ post: PostDTO; comments: CommentDTO[] }>(
+      const res = await apiFetch<{ post?: PostDTO; comments?: CommentDTO[] }>(
         `/api/v1/posts/${postId}`
       );
-      setPost(res.post);
-      setComments(res.comments);
+      setPost(res.post ?? null);
+      setComments(Array.isArray(res.comments) ? res.comments : []);
     } catch {
       showToast('Post not found.', 'error');
     } finally {

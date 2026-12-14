@@ -23,13 +23,15 @@ export function ConnectionsScreen() {
     setLoading(true);
     try {
       const res = await apiFetch<{
-        friends: FriendStreakDTO[];
-        couples: CoupleStreakDTO[];
-        groups: GroupStreakDTO[];
+        friends?: FriendStreakDTO[];
+        couples?: CoupleStreakDTO[];
+        groups?: GroupStreakDTO[];
       }>('/api/v1/connections');
-      setFriends(res.friends);
-      setCouples(res.couples);
-      setGroups(res.groups);
+      setFriends(Array.isArray(res.friends) ? res.friends : []);
+      setCouples(Array.isArray(res.couples) ? res.couples : []);
+      setGroups(Array.isArray(res.groups) ? res.groups : []);
+    } catch {
+      // Ignore transient errors
     } finally {
       setLoading(false);
     }
@@ -41,8 +43,12 @@ export function ConnectionsScreen() {
 
   const openInviteModal = async () => {
     setInviteOpen(true);
-    const res = await apiFetch<{ people: PublicUserSummary[] }>('/api/v1/explore');
-    setCandidates(res.people);
+    try {
+      const res = await apiFetch<{ people?: PublicUserSummary[] }>('/api/v1/explore');
+      setCandidates(Array.isArray(res.people) ? res.people : []);
+    } catch {
+      setCandidates([]);
+    }
   };
 
   const sendInvite = async (person: PublicUserSummary) => {

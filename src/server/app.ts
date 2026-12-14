@@ -59,7 +59,26 @@ export function createApiApp(): express.Express {
   // Centralized error handler
   app.use(
     (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-      console.error('[npost-api] unhandled error:', err);
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      const name = err instanceof Error ? err.name : '';
+      console.error('[npost-api] unhandled error:', msg);
+
+      if (/bad auth|authentication failed/i.test(msg)) {
+        res.status(503).json({
+          error:
+            'MongoDB authentication failed. Update MONGODB_URI in AI Studio Secrets / Vercel Env with your current Atlas Database Access password (remove any < > brackets around the password and URL-encode special characters).',
+        });
+        return;
+      }
+
+      if (name === 'MongoServerSelectionError' || /ServerSelectionError|ENOTFOUND|ETIMEDOUT/i.test(msg)) {
+        res.status(503).json({
+          error:
+            'Unable to connect to MongoDB Atlas. Please check MONGODB_URI and Atlas Network Access (allow 0.0.0.0/0).',
+        });
+        return;
+      }
+
       res.status(500).json({ error: 'Internal server error.' });
     }
   );

@@ -15,13 +15,15 @@ export function NotificationsScreen() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await apiFetch<{ notifications: NotificationDTO[]; unreadCount: number }>(
+      const res = await apiFetch<{ notifications?: NotificationDTO[]; unreadCount?: number }>(
         `/api/v1/notifications?category=${category}`
       );
-      setItems(res.notifications);
-      if (category === 'ALL') {
+      setItems(Array.isArray(res.notifications) ? res.notifications : []);
+      if (category === 'ALL' && typeof res.unreadCount === 'number') {
         setUnreadNotifications(res.unreadCount);
       }
+    } catch {
+      // Ignore transient errors
     } finally {
       setLoading(false);
     }

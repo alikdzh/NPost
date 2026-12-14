@@ -24,13 +24,15 @@ export function ExploreScreen() {
     setLoading(true);
     try {
       const res = await apiFetch<{
-        trendingTopics: { rank: string; tag: string; postsLabel: string }[];
-        people: SuggestedPerson[];
-        matchingPosts: PostDTO[];
+        trendingTopics?: { rank: string; tag: string; postsLabel: string }[];
+        people?: SuggestedPerson[];
+        matchingPosts?: PostDTO[];
       }>(`/api/v1/explore?q=${encodeURIComponent(q)}`);
-      setTopics(res.trendingTopics);
-      setPeople(res.people);
-      setMatchingPosts(res.matchingPosts);
+      setTopics(Array.isArray(res.trendingTopics) ? res.trendingTopics : []);
+      setPeople(Array.isArray(res.people) ? res.people : []);
+      setMatchingPosts(Array.isArray(res.matchingPosts) ? res.matchingPosts : []);
+    } catch {
+      // Keep existing state on transient errors
     } finally {
       setLoading(false);
     }

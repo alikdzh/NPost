@@ -154,6 +154,7 @@ async function getConnectedMongoClient(uri: string): Promise<MongoClient> {
     globalThis.__npostMongoUri = uri;
     globalThis.__npostMongoClientPromise = client.connect().catch((err) => {
       globalThis.__npostMongoClientPromise = undefined;
+      globalThis.__npostMongoUri = undefined;
       throw err;
     });
   }
