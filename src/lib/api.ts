@@ -69,3 +69,25 @@ export function getTelegramWebApp(): TelegramWebAppInterface | null {
   const w = window as unknown as { Telegram?: { WebApp?: TelegramWebAppInterface } };
   return w.Telegram?.WebApp ?? null;
 }
+
+export function getTelegramInitData(): string {
+  const direct = getTelegramWebApp()?.initData;
+  if (direct && direct.length > 10) return direct;
+
+  try {
+    const hash = window.location.hash?.startsWith('#')
+      ? window.location.hash.slice(1)
+      : window.location.hash || '';
+    if (hash) {
+      const hashData = new URLSearchParams(hash).get('tgWebAppData');
+      if (hashData && hashData.length > 10) return hashData;
+    }
+    const searchData = new URLSearchParams(window.location.search).get('tgWebAppData');
+    if (searchData && searchData.length > 10) return searchData;
+  } catch {
+    // Ignore URL parsing errors
+  }
+
+  return '';
+}
+

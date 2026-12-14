@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import type { PermissionKey, UserProfileDTO } from '../shared/types';
-import { apiFetch, getTelegramWebApp, setAuthToken } from '../lib/api';
+import { apiFetch, getTelegramInitData, getTelegramWebApp, setAuthToken } from '../lib/api';
 
 export type SheetModal =
   | { kind: 'CHECKIN_SUCCESS'; days: number; nextMilestone: number; coins: number }
@@ -84,10 +84,11 @@ export const useNPostStore = create<NPostState>((set, get) => ({
         authMode: 'TELEGRAM_MINI_APP' | 'PREVIEW_SESSION';
       };
 
-      if (tg?.initData && tg.initData.length > 10) {
+      const initData = getTelegramInitData();
+      if (initData) {
         sessionData = await apiFetch('/api/v1/auth/telegram', {
           method: 'POST',
-          body: JSON.stringify({ initData: tg.initData, timezone: tz }),
+          body: JSON.stringify({ initData, timezone: tz }),
         });
       } else {
         sessionData = await apiFetch('/api/v1/auth/preview', {

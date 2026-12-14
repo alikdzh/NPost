@@ -7,7 +7,6 @@ import {
   resolveMongoConfig,
   type MongoRuntimeConfig,
 } from './config';
-import { openSqliteCompatDatabase, SqliteCompatCollection } from './sqliteCompat';
 import type {
   AchievementDoc,
   AdminAuditLogDoc,
@@ -100,7 +99,8 @@ function wrapMongoDb(db: Db): NPostCollections {
   };
 }
 
-function wrapSqliteCompat(): NPostCollections {
+async function wrapSqliteCompat(): Promise<NPostCollections> {
+  const { openSqliteCompatDatabase, SqliteCompatCollection } = await import('./sqliteCompat');
   const sqlite = openSqliteCompatDatabase();
   const col = <T extends { _id: string }>(name: string) =>
     new SqliteCompatCollection<T>(sqlite, name);
@@ -1133,7 +1133,7 @@ async function initializeDatabase(): Promise<NPostCollections> {
 
     cachedConfig = { ...config, dbName: activeDbName };
   } else {
-    collections = wrapSqliteCompat();
+    collections = await wrapSqliteCompat();
     try {
       await seedIfEmpty(collections);
     } catch (err) {

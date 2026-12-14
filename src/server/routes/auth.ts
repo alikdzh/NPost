@@ -73,7 +73,10 @@ router.post(
       return;
     }
 
-    const botToken = process.env.TELEGRAM_BOT_TOKEN;
+    const botToken = (process.env.TELEGRAM_BOT_TOKEN || '')
+      .trim()
+      .replace(/^["']|["']$/g, '')
+      .trim();
     if (!botToken) {
       res.status(503).json({
         error: 'TELEGRAM_BOT_TOKEN is not configured on the server.',

@@ -14,7 +14,10 @@ const router = Router();
 router.post(
   '/webhook',
   asyncHandler(async (req, res) => {
-    const expectedSecret = process.env.TELEGRAM_WEBHOOK_SECRET;
+    const expectedSecret = (process.env.TELEGRAM_WEBHOOK_SECRET || '')
+      .trim()
+      .replace(/^["']|["']$/g, '')
+      .trim();
     if (expectedSecret) {
       const provided = String(req.headers['x-telegram-bot-api-secret-token'] || '');
       const a = Buffer.from(provided);
@@ -71,7 +74,10 @@ router.post(
       throw err;
     }
 
-    const botToken = process.env.TELEGRAM_BOT_TOKEN;
+    const botToken = (process.env.TELEGRAM_BOT_TOKEN || '')
+      .trim()
+      .replace(/^["']|["']$/g, '')
+      .trim();
 
     if (update.pre_checkout_query && botToken) {
       await fetch(`https://api.telegram.org/bot${botToken}/answerPreCheckoutQuery`, {

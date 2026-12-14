@@ -5,9 +5,20 @@ import { hasPermission } from '../core/rbac';
 import { signSessionToken, verifySessionToken } from '../core/telegramAuth';
 import { PermissionKey, RoleName } from '../../shared/types';
 
-// In-memory runtime fallback if SESSION_SECRET is unset
-const RUNTIME_SESSION_SECRET =
-  process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+// Derive a deterministic HMAC secret across serverless instances if SESSION_SECRET is unset
+function resolveSessionSecret(): string {
+  const explicit = (process.env.SESSION_SECRET || '').trim().replace(/^["']|["']$/g, '');
+  if (explicit) return explicit;
+  const fallbackSeed =
+    (process.env.TELEGRAM_BOT_TOKEN || '').trim() ||
+    (process.env.MONGODB_URI || '').trim();
+  if (fallbackSeed) {
+    return crypto.createHmac('sha256', 'npost-session-key-v1').update(fallbackSeed).digest('hex');
+  }
+  return crypto.randomBytes(32).toString('hex');
+}
+
+const RUNTIME_SESSION_SECRET = resolveSessionSecret();
 
 export interface AuthenticatedContext {
   sessionId: string;

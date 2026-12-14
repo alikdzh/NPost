@@ -1,7 +1,10 @@
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
 import type { CollectionLike, CursorLike } from './types';
+
+const require = createRequire(import.meta.url);
 
 function matchesCondition(value: unknown, condition: unknown): boolean {
   if (
@@ -128,7 +131,7 @@ function makeDuplicateKeyError(message: string): Error & { code: number } {
 
 export class SqliteCompatCollection<T extends { _id: string }> implements CollectionLike<T> {
   constructor(
-    private readonly db: DatabaseSync,
+    private readonly db: DatabaseSyncType,
     private readonly name: string
   ) {}
 
@@ -323,7 +326,8 @@ export class SqliteCompatCollection<T extends { _id: string }> implements Collec
   }
 }
 
-export function openSqliteCompatDatabase(customPath?: string): DatabaseSync {
+export function openSqliteCompatDatabase(customPath?: string): DatabaseSyncType {
+  const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
   const defaultDbPath = process.env.VERCEL
     ? '/tmp/npost.db'
     : path.resolve(process.cwd(), 'data', 'npost.db');
