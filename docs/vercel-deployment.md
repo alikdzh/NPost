@@ -10,7 +10,7 @@ This guide covers deploying **NPost** (Vite React frontend + Express REST API se
 |---|---|---|
 | **Frontend SPA** | `index.html`, `src/*` -> `dist/` | Built via `npm run build` (`vite build`) and served on Vercel's Edge Network. |
 | **SPA Routing** | `vercel.json` (`rewrites`) | Non-API paths (`/home`, `/profile/*`, `/admin/*`, etc.) rewrite to `/index.html`. |
-| **Serverless API** | `api/index.ts` -> `src/server/app.ts` | All `/api/*` requests rewrite to `api/index.ts` running Express in Node.js 22.x (`maxDuration: 30s`, `memory: 1024MB`). |
+| **Serverless API** | `api/index.ts` -> `src/server/app.ts` | All `/api/*` requests rewrite to `api/index.ts` running Express in Node.js 22.x (`maxDuration: 30s`). |
 | **Database** | `src/server/db/database.ts` + `src/server/db/config.ts` | Connects to **MongoDB Atlas** via `MONGODB_URI` and selects the database explicitly via `MONGODB_DB_NAME` (defaults to `npost`). |
 
 > **Important Deployment Notes**
