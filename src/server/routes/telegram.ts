@@ -1,14 +1,26 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import { getCollections, isDuplicateKeyError } from '../db/database';
+import { getCollections } from '../db/database';
 import { asyncHandler, requireAuth, requirePermission } from '../middleware/auth';
-import { dispatchNotification, getTelegramBotToken } from '../core/notifications';
+import {
+  getPublicAppBaseUrl,
+  getTelegramBotToken,
+  sendTelegramBotMessageDetailed,
+} from '../core/notifications';
 import {
   BOT_COMMAND_DEFINITIONS,
-  handleTelegramWebhookUpdate,
+  deleteTelegramWebhook,
+  getTelegramBotDiagnostics,
+  processTelegramUpdateIdempotently,
   syncTelegramBotCommands,
   type TelegramUpdatePayload,
 } from '../core/telegramBot';
+import {
+  isTelegramPollingActive,
+  startBotPollingLoop,
+  stopBotPollingLoop,
+} from '../core/botRuntime';
+import { processDueDailyStreakReminders } from '../core/reminderService';
 
 const router = Router();
 
@@ -30,118 +42,20 @@ router.post(
       const a = Buffer.from(provided);
       const b = Buffer.from(expectedSecret);
       if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        console.warn('[npost-bot] Rejected webhook request: X-Telegram-Bot-Api-Secret-Token mismatch.');
         res.status(401).json({ error: 'Invalid Telegram webhook secret.' });
         return;
       }
     }
 
     const update = req.body as TelegramUpdatePayload;
-
     if (!update || typeof update.update_id !== 'number') {
       res.status(400).json({ error: 'Invalid Telegram update payload.' });
       return;
     }
 
-    const db = await getCollections();
-    const eventType = update.pre_checkout_query
-      ? 'pre_checkout_query'
-      : update.message?.successful_payment
-        ? 'successful_payment'
-        : update.callback_query
-          ? 'callback_query'
-          : update.message?.text?.startsWith('/')
-            ? 'command'
-            : 'message';
-
-    try {
-      await db.telegram_webhook_events.insertOne({
-        _id: String(update.update_id),
-        updateId: update.update_id,
-        eventType,
-        payload: update,
-        processedAt: new Date().toISOString(),
-      });
-    } catch (err) {
-      if (isDuplicateKeyError(err)) {
-        res.json({ ok: true, deduplicated: true });
-        return;
-      }
-      throw err;
-    }
-
-    const botToken = getTelegramBotToken();
-
-    if (update.pre_checkout_query && botToken) {
-      await fetch(`https://api.telegram.org/bot${botToken}/answerPreCheckoutQuery`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pre_checkout_query_id: update.pre_checkout_query.id, ok: true }),
-      }).catch(() => undefined);
-    }
-
-    if (update.message?.successful_payment) {
-      const payment = update.message.successful_payment;
-      try {
-        const meta = JSON.parse(payment.invoice_payload) as {
-          userId: string;
-          packageCode: 'COINS_500' | 'COINS_1200' | 'COINS_3000';
-        };
-        const coinMap = { COINS_500: 500, COINS_1200: 1200, COINS_3000: 3000 };
-        const coins = coinMap[meta.packageCode] ?? 0;
-
-        if (coins > 0 && meta.userId && payment.telegram_payment_charge_id) {
-          const dup = await db.coin_purchases.findOne({
-            telegramPaymentChargeId: payment.telegram_payment_charge_id,
-          });
-          if (!dup) {
-            const nowIso = new Date().toISOString();
-            await db.coin_purchases.insertOne({
-              _id: `cp_${crypto.randomUUID().slice(0, 10)}`,
-              userId: meta.userId,
-              packageCode: meta.packageCode,
-              coinsAmount: coins,
-              starsAmount: payment.total_amount,
-              telegramPaymentChargeId: payment.telegram_payment_charge_id,
-              status: 'COMPLETED',
-              createdAt: nowIso,
-            });
-
-            await db.wallets.updateOne(
-              { _id: meta.userId },
-              {
-                $inc: { balance: coins, totalEarned: coins },
-                $set: { updatedAt: nowIso },
-              }
-            );
-
-            await db.wallet_transactions.insertOne({
-              _id: `wtx_${crypto.randomUUID().slice(0, 10)}`,
-              userId: meta.userId,
-              type: 'COIN_PURCHASE',
-              amount: coins,
-              title: 'Telegram Stars Top-Up',
-              subtitle: 'Verified',
-              createdAt: nowIso,
-            });
-
-            await dispatchNotification({
-              userId: meta.userId,
-              category: 'SYSTEM',
-              type: 'COIN_TOPUP',
-              title: `+${coins.toLocaleString()} NPost Coins ditambahkan!`,
-              body: 'Pembelian koin via Telegram Stars berhasil diverifikasi.',
-              targetRoute: '/wallet',
-              createdAt: nowIso,
-            });
-          }
-        }
-      } catch {
-        // Ignore malformed payload
-      }
-    }
-
-    const handled = await handleTelegramWebhookUpdate(update, { botToken });
-    res.json({ ok: true, eventType: handled.eventType || eventType, action: handled.handledAction });
+    const result = await processTelegramUpdateIdempotently(update);
+    res.json(result);
   })
 );
 
@@ -161,7 +75,11 @@ router.post(
       res.status(502).json({ error: 'Failed to sync commands with Telegram Bot API.' });
       return;
     }
-    res.json({ ok: true, commands: BOT_COMMAND_DEFINITIONS });
+    res.json({
+      ok: true,
+      commandCount: BOT_COMMAND_DEFINITIONS.length,
+      commands: BOT_COMMAND_DEFINITIONS,
+    });
   })
 );
 
@@ -176,15 +94,31 @@ router.post(
       return;
     }
 
-    const baseUrl = String(req.body?.appUrl || process.env.APP_URL || '')
+    const explicitBase = String(req.body?.appUrl || '')
+      .trim()
+      .replace(/^["']|["']$/g, '')
       .trim()
       .replace(/\/+$/, '');
+    const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0]?.trim();
+    const requestHost = req.get('host');
+    const inferredHttpsOrigin =
+      (forwardedProto === 'https' || req.protocol === 'https') && requestHost
+        ? `https://${requestHost}`
+        : '';
+
+    const baseUrl =
+      (explicitBase.startsWith('https://') ? explicitBase : '') ||
+      getPublicAppBaseUrl() ||
+      inferredHttpsOrigin;
+
     if (!baseUrl.startsWith('https://')) {
       res.status(400).json({
-        error: 'A public https:// APP_URL is required to register a Telegram Bot webhook.',
+        error: 'A public https:// URL is required to register a Telegram Bot webhook.',
       });
       return;
     }
+
+    stopBotPollingLoop();
 
     const webhookUrl = `${baseUrl}/api/v1/telegram/webhook`;
     const secret = (process.env.TELEGRAM_WEBHOOK_SECRET || '')
@@ -217,25 +151,126 @@ router.post(
   })
 );
 
+router.post(
+  '/setup-polling',
+  requireAuth,
+  requirePermission('telegram.configure'),
+  asyncHandler(async (_req, res) => {
+    const botToken = getTelegramBotToken();
+    if (!botToken) {
+      res.status(400).json({ error: 'TELEGRAM_BOT_TOKEN is not configured.' });
+      return;
+    }
+    if (process.env.VERCEL) {
+      res.status(400).json({
+        error: 'Polling mode is only available on long-lived Node servers. Use Register Webhook on Vercel.',
+      });
+      return;
+    }
+
+    const del = await deleteTelegramWebhook({ botToken });
+    if (!del.ok) {
+      res.status(502).json({ error: del.error || 'Failed to clear Telegram webhook.' });
+      return;
+    }
+    const started = startBotPollingLoop(botToken);
+    res.json({ ok: started, pollingActive: isTelegramPollingActive() });
+  })
+);
+
+router.post(
+  '/test-bot',
+  requireAuth,
+  requirePermission('telegram.configure'),
+  asyncHandler(async (req, res) => {
+    const botToken = getTelegramBotToken();
+    if (!botToken) {
+      res.status(400).json({ error: 'TELEGRAM_BOT_TOKEN is not configured.' });
+      return;
+    }
+
+    const db = await getCollections();
+    const authUser = await db.users.findOne({ _id: req.auth!.userId });
+    const targetChatId = String(req.body?.chatId || authUser?.telegramId || '').trim();
+    if (!/^-?\d+$/.test(targetChatId)) {
+      res.status(400).json({ error: 'Valid numeric Telegram chat ID is required.' });
+      return;
+    }
+
+    const result = await sendTelegramBotMessageDetailed(
+      targetChatId,
+      {
+        parse_mode: 'HTML',
+        text:
+          `✅ <b>NPost Bot Test Successful</b>\n\n` +
+          `Bot connection is active and able to deliver commands and streak reminders to your Telegram chat.`,
+        reply_markup: {
+          inline_keyboard: [[{ text: '🔥 My Streaks', callback_data: 'cmd:streaks' }]],
+        },
+      },
+      { botToken }
+    );
+
+    if (!result.ok) {
+      res.status(502).json({
+        error: result.error || 'Telegram rejected the test message. Make sure you have sent /start to the bot first.',
+      });
+      return;
+    }
+
+    res.json({ ok: true, chatId: targetChatId });
+  })
+);
+
 router.get(
   '/status',
   requireAuth,
   requirePermission('telegram.configure'),
   asyncHandler(async (_req, res) => {
     const db = await getCollections();
-    const [events, botSetting] = await Promise.all([
+    const botToken = getTelegramBotToken();
+    const [events, botSetting, diag] = await Promise.all([
       db.telegram_webhook_events.find().sort({ processedAt: -1 }).limit(20).toArray(),
       db.platform_settings.findOne({ _id: 'bot_username' }),
+      botToken ? getTelegramBotDiagnostics({ botToken }) : Promise.resolve(null),
     ]);
 
+    if (diag?.botUsername && diag.botUsername !== botSetting?.value) {
+      await db.platform_settings
+        .updateOne(
+          { _id: 'bot_username' },
+          {
+            $set: {
+              key: 'bot_username',
+              value: diag.botUsername,
+              updatedBy: 'system',
+              updatedAt: new Date().toISOString(),
+            },
+          },
+          { upsert: true }
+        )
+        .catch(() => undefined);
+    }
+
+    const configuredAppUrl = getPublicAppBaseUrl() || '';
     res.json({
-      botConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN),
-      webhookSecretConfigured: Boolean(process.env.TELEGRAM_WEBHOOK_SECRET),
+      botConfigured: Boolean(botToken),
+      botReachable: diag?.botReachable ?? false,
+      botId: diag?.botId ?? null,
+      botError: diag?.botError ?? null,
+      webhookSecretConfigured: Boolean(
+        (process.env.TELEGRAM_WEBHOOK_SECRET || '').trim().replace(/^["']|["']$/g, '').trim()
+      ),
       botUsername:
         (process.env.TELEGRAM_BOT_USERNAME || '').trim().replace(/^@/, '') ||
+        diag?.botUsername ||
         botSetting?.value ||
         '',
-      webhookUrl: `${process.env.APP_URL || ''}/api/v1/telegram/webhook`,
+      configuredAppUrl,
+      webhookUrl: configuredAppUrl ? `${configuredAppUrl}/api/v1/telegram/webhook` : '',
+      liveWebhook: diag?.webhookInfo ?? null,
+      pollingActive: isTelegramPollingActive(),
+      isServerless: Boolean(process.env.VERCEL),
       commands: BOT_COMMAND_DEFINITIONS,
       recentEvents: events.map((e) => ({
         updateId: e.updateId,
@@ -243,6 +278,28 @@ router.get(
         processedAt: e.processedAt,
       })),
     });
+  })
+);
+
+const runRemindersCron = asyncHandler(async (req, res, next) => {
+  const cronSecret = (process.env.CRON_SECRET || '').trim();
+  const authHeader = String(req.headers.authorization || '');
+  if (cronSecret && authHeader === `Bearer ${cronSecret}`) {
+    const result = await processDueDailyStreakReminders();
+    res.json({ ok: true, ...result });
+    return;
+  }
+  next();
+});
+
+router.all(
+  '/cron/daily-reminders',
+  runRemindersCron,
+  requireAuth,
+  requirePermission('telegram.configure'),
+  asyncHandler(async (_req, res) => {
+    const result = await processDueDailyStreakReminders();
+    res.json({ ok: true, ...result });
   })
 );
 

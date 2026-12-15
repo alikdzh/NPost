@@ -262,6 +262,9 @@ export interface UserSettingsDTO {
   notificationsStreaks: boolean;
   notificationsGifts: boolean;
   notificationsTelegramBot: boolean;
+  streakReminderEnabled: boolean;
+  streakReminderTime: string;
+  timezone: string;
   theme: 'OBSIDIAN_VIOLET' | 'MIDNIGHT_DARK';
   language: 'en' | 'id';
 }

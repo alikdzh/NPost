@@ -1,28 +1,33 @@
-import { getCollections } from '../db/database';
+import crypto from 'node:crypto';
+import { getCollections, isDuplicateKeyError } from '../db/database';
 import { escapeMongoRegex } from '../db/config';
 import { getLocalDayKey } from './streakRules';
 import { performBulkDailyCheckIn, respondToStreakInvitation } from './streakService';
 import {
+  dispatchNotification,
   escapeTelegramHtml,
   getMiniAppPublicUrl,
   getTelegramBotToken,
-  sendTelegramBotMessage,
+  sendTelegramBotMessageDetailed,
 } from './notifications';
+
+export interface TelegramMessagePayload {
+  message_id?: number;
+  chat?: { id: number; type: string; title?: string };
+  from?: { id: number; first_name?: string; last_name?: string; username?: string };
+  text?: string;
+  successful_payment?: {
+    currency: string;
+    total_amount: number;
+    invoice_payload: string;
+    telegram_payment_charge_id: string;
+  };
+}
 
 export interface TelegramUpdatePayload {
   update_id?: number;
-  message?: {
-    message_id?: number;
-    chat?: { id: number; type: string; title?: string };
-    from?: { id: number; first_name?: string; last_name?: string; username?: string };
-    text?: string;
-    successful_payment?: {
-      currency: string;
-      total_amount: number;
-      invoice_payload: string;
-      telegram_payment_charge_id: string;
-    };
-  };
+  message?: TelegramMessagePayload;
+  edited_message?: TelegramMessagePayload;
   callback_query?: {
     id: string;
     from: { id: number; first_name?: string; username?: string };
@@ -83,33 +88,124 @@ export function parseTelegramCommand(rawText: string): { command: string; args: 
 
 async function callTelegramApi(
   method: string,
-  body: Record<string, unknown>,
+  body?: Record<string, unknown>,
   options: { botToken?: string; fetchImpl?: typeof fetch } = {}
-): Promise<boolean> {
+): Promise<{ ok: boolean; result?: unknown; description?: string }> {
   const botToken = options.botToken ?? getTelegramBotToken();
-  if (!botToken) return false;
+  if (!botToken) return { ok: false, description: 'TELEGRAM_BOT_TOKEN is not configured.' };
   const fetchFn = options.fetchImpl ?? fetch;
   try {
     const res = await fetchFn(`https://api.telegram.org/bot${botToken}/${method}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(4000),
+      method: body ? 'POST' : 'GET',
+      headers: body ? { 'Content-Type': 'application/json' } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(4500),
     });
-    return res.ok;
-  } catch {
-    return false;
+    const json = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      result?: unknown;
+      description?: string;
+    };
+    if (!res.ok || json.ok === false) {
+      const desc = json.description || res.statusText || `HTTP ${res.status}`;
+      console.warn(`[npost-bot] ${method} failed: ${desc}`);
+      return { ok: false, description: desc };
+    }
+    return { ok: true, result: json.result };
+  } catch (err) {
+    const desc = err instanceof Error ? err.message : 'Network error';
+    console.warn(`[npost-bot] ${method} error: ${desc}`);
+    return { ok: false, description: desc };
   }
 }
 
 export async function syncTelegramBotCommands(
   options: { botToken?: string; fetchImpl?: typeof fetch } = {}
 ): Promise<boolean> {
-  return callTelegramApi(
+  const res = await callTelegramApi(
     'setMyCommands',
     { commands: BOT_COMMAND_DEFINITIONS },
     options
   );
+  return res.ok;
+}
+
+export interface TelegramBotDiagnostics {
+  botReachable: boolean;
+  botId: string | null;
+  botUsername: string | null;
+  botError: string | null;
+  webhookInfo: {
+    url: string;
+    hasCustomCertificate: boolean;
+    pendingUpdateCount: number;
+    lastErrorDate: string | null;
+    lastErrorMessage: string | null;
+    maxConnections: number | null;
+  } | null;
+}
+
+export async function getTelegramBotDiagnostics(
+  options: { botToken?: string; fetchImpl?: typeof fetch } = {}
+): Promise<TelegramBotDiagnostics> {
+  const botToken = options.botToken ?? getTelegramBotToken();
+  if (!botToken) {
+    return {
+      botReachable: false,
+      botId: null,
+      botUsername: null,
+      botError: 'TELEGRAM_BOT_TOKEN is not configured.',
+      webhookInfo: null,
+    };
+  }
+
+  const [meRes, hookRes] = await Promise.all([
+    callTelegramApi('getMe', undefined, { botToken, fetchImpl: options.fetchImpl }),
+    callTelegramApi('getWebhookInfo', undefined, { botToken, fetchImpl: options.fetchImpl }),
+  ]);
+
+  const me = meRes.ok && meRes.result ? (meRes.result as { id?: number; username?: string }) : null;
+  const hook =
+    hookRes.ok && hookRes.result
+      ? (hookRes.result as {
+          url?: string;
+          has_custom_certificate?: boolean;
+          pending_update_count?: number;
+          last_error_date?: number;
+          last_error_message?: string;
+          max_connections?: number;
+        })
+      : null;
+
+  return {
+    botReachable: meRes.ok,
+    botId: me?.id ? String(me.id) : null,
+    botUsername: me?.username || null,
+    botError: meRes.ok ? null : meRes.description || 'Unable to reach Telegram Bot API.',
+    webhookInfo: hook
+      ? {
+          url: String(hook.url || ''),
+          hasCustomCertificate: Boolean(hook.has_custom_certificate),
+          pendingUpdateCount: Number(hook.pending_update_count ?? 0),
+          lastErrorDate: hook.last_error_date
+            ? new Date(hook.last_error_date * 1000).toISOString()
+            : null,
+          lastErrorMessage: hook.last_error_message || null,
+          maxConnections: hook.max_connections ?? null,
+        }
+      : null,
+  };
+}
+
+export async function deleteTelegramWebhook(
+  options: { botToken?: string; dropPendingUpdates?: boolean; fetchImpl?: typeof fetch } = {}
+): Promise<{ ok: boolean; error?: string }> {
+  const res = await callTelegramApi(
+    'deleteWebhook',
+    { drop_pending_updates: Boolean(options.dropPendingUpdates) },
+    options
+  );
+  return { ok: res.ok, error: res.description };
 }
 
 async function buildStartMessage(telegramUserId: string, firstName?: string) {
@@ -528,18 +624,21 @@ export async function handleTelegramWebhookUpdate(
         { botToken, fetchImpl: options.fetchImpl }
       );
       if (reply && chatId) {
-        await sendTelegramBotMessage(
+        const sent = await sendTelegramBotMessageDetailed(
           chatId,
           { parse_mode: 'HTML', disable_web_page_preview: true, ...reply },
           { botToken, fetchImpl: options.fetchImpl }
         );
+        if (!sent.ok) {
+          console.warn(`[npost-bot] callback reply failed for ${data}: ${sent.error}`);
+        }
       }
     }
 
     return { eventType: 'callback_query', handledAction: data || 'callback' };
   }
 
-  const msg = update.message;
+  const msg = update.message ?? update.edited_message;
   if (msg?.text && msg.chat && botToken) {
     const tgId = String(msg.from?.id ?? msg.chat.id);
     const { command, args } = parseTelegramCommand(msg.text);
@@ -577,14 +676,152 @@ export async function handleTelegramWebhookUpdate(
     }
 
     if (reply) {
-      await sendTelegramBotMessage(
+      const sent = await sendTelegramBotMessageDetailed(
         msg.chat.id,
         { parse_mode: 'HTML', disable_web_page_preview: true, ...reply },
         { botToken, fetchImpl: options.fetchImpl }
       );
+      if (!sent.ok) {
+        console.warn(
+          `[npost-bot] command reply failed for ${command || 'message'} to chat ${msg.chat.id}: ${sent.error}`
+        );
+      }
       return { eventType: command ? 'command' : 'message', handledAction: command || 'menu' };
     }
   }
 
   return { eventType: 'message', handledAction: 'none' };
+}
+
+export async function processTelegramUpdateIdempotently(
+  update: TelegramUpdatePayload,
+  options: { botToken?: string; fetchImpl?: typeof fetch } = {}
+): Promise<{
+  ok: boolean;
+  deduplicated?: boolean;
+  eventType: string;
+  action?: string;
+}> {
+  if (!update || typeof update.update_id !== 'number') {
+    return { ok: false, eventType: 'invalid' };
+  }
+
+  const db = await getCollections();
+  const msg = update.message ?? update.edited_message;
+  const eventType = update.pre_checkout_query
+    ? 'pre_checkout_query'
+    : msg?.successful_payment
+      ? 'successful_payment'
+      : update.callback_query
+        ? 'callback_query'
+        : msg?.text?.trim().startsWith('/')
+          ? 'command'
+          : 'message';
+
+  try {
+    await db.telegram_webhook_events.insertOne({
+      _id: String(update.update_id),
+      updateId: update.update_id,
+      eventType,
+      payload: update,
+      processedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    if (isDuplicateKeyError(err)) {
+      return { ok: true, deduplicated: true, eventType };
+    }
+    throw err;
+  }
+
+  const botToken = options.botToken ?? getTelegramBotToken();
+  if (!botToken) {
+    console.warn('[npost-bot] Update received but TELEGRAM_BOT_TOKEN is empty; allowing retry later.');
+    await db.telegram_webhook_events.deleteOne({ _id: String(update.update_id) }).catch(() => undefined);
+    throw new Error('TELEGRAM_BOT_TOKEN is not configured.');
+  }
+
+  try {
+    if (update.pre_checkout_query) {
+      await callTelegramApi(
+        'answerPreCheckoutQuery',
+        { pre_checkout_query_id: update.pre_checkout_query.id, ok: true },
+        { botToken, fetchImpl: options.fetchImpl }
+      );
+    }
+
+    if (msg?.successful_payment) {
+      const payment = msg.successful_payment;
+      try {
+        const meta = JSON.parse(payment.invoice_payload) as {
+          userId: string;
+          packageCode: 'COINS_500' | 'COINS_1200' | 'COINS_3000';
+        };
+        const coinMap = { COINS_500: 500, COINS_1200: 1200, COINS_3000: 3000 };
+        const coins = coinMap[meta.packageCode] ?? 0;
+
+        if (coins > 0 && meta.userId && payment.telegram_payment_charge_id) {
+          const dup = await db.coin_purchases.findOne({
+            telegramPaymentChargeId: payment.telegram_payment_charge_id,
+          });
+          if (!dup) {
+            const nowIso = new Date().toISOString();
+            await db.coin_purchases.insertOne({
+              _id: `cp_${crypto.randomUUID().slice(0, 10)}`,
+              userId: meta.userId,
+              packageCode: meta.packageCode,
+              coinsAmount: coins,
+              starsAmount: payment.total_amount,
+              telegramPaymentChargeId: payment.telegram_payment_charge_id,
+              status: 'COMPLETED',
+              createdAt: nowIso,
+            });
+
+            await db.wallets.updateOne(
+              { _id: meta.userId },
+              {
+                $inc: { balance: coins, totalEarned: coins },
+                $set: { updatedAt: nowIso },
+              }
+            );
+
+            await db.wallet_transactions.insertOne({
+              _id: `wtx_${crypto.randomUUID().slice(0, 10)}`,
+              userId: meta.userId,
+              type: 'COIN_PURCHASE',
+              amount: coins,
+              title: 'Telegram Stars Top-Up',
+              subtitle: 'Verified',
+              createdAt: nowIso,
+            });
+
+            await dispatchNotification({
+              userId: meta.userId,
+              category: 'SYSTEM',
+              type: 'COIN_TOPUP',
+              title: `+${coins.toLocaleString()} NPost Coins ditambahkan!`,
+              body: 'Pembelian koin via Telegram Stars berhasil diverifikasi.',
+              targetRoute: '/wallet',
+              createdAt: nowIso,
+            });
+          }
+        }
+      } catch {
+        // Ignore malformed payload
+      }
+    }
+
+    const handled = await handleTelegramWebhookUpdate(update, {
+      botToken,
+      fetchImpl: options.fetchImpl,
+    });
+    return {
+      ok: true,
+      eventType: handled.eventType || eventType,
+      action: handled.handledAction,
+    };
+  } catch (err) {
+    // Allow Telegram or polling to retry if processing failed unexpectedly
+    await db.telegram_webhook_events.deleteOne({ _id: String(update.update_id) }).catch(() => undefined);
+    throw err;
+  }
 }

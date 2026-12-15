@@ -1,11 +1,40 @@
-import { useEffect, useState } from 'react';
-import { AtSign, Check, ChevronRight, Crown, Shield, Wallet } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { AtSign, BellRing, Check, ChevronRight, Clock, Crown, Shield, Wallet } from 'lucide-react';
 import type { UserProfileDTO, UserSettingsDTO } from '../shared/types';
 import { apiFetch } from '../lib/api';
 import { useNPostStore } from '../stores/useNPostStore';
 import { AppShell } from '../components/layout/AppShell';
 import { RoleBadge, UserAvatar } from '../components/badges/RoleBadge';
-import { NPostSelect } from '../components/ui/NPostSelect';
+import { NPostSelect, type NPostSelectOption } from '../components/ui/NPostSelect';
+
+const HOUR_OPTIONS: NPostSelectOption[] = Array.from({ length: 24 }, (_, h) => {
+  const val = String(h).padStart(2, '0');
+  return { value: val, label: `${val}:00`.slice(0, 2) };
+});
+
+const BASE_MINUTE_VALUES = ['00', '05', '10', '15', '20', '25', '30', '35', '40', '45', '50', '55'];
+
+const COMMON_TIMEZONES = [
+  'Asia/Jakarta',
+  'Asia/Makassar',
+  'Asia/Jayapura',
+  'Asia/Singapore',
+  'Asia/Kuala_Lumpur',
+  'Asia/Bangkok',
+  'Asia/Tokyo',
+  'UTC',
+  'Europe/London',
+  'America/New_York',
+  'America/Los_Angeles',
+];
+
+function getBrowserTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    return 'UTC';
+  }
+}
 
 export function SettingsScreen() {
   const {
@@ -21,6 +50,9 @@ export function SettingsScreen() {
   const [settings, setSettings] = useState<UserSettingsDTO | null>(null);
   const [usernameInput, setUsernameInput] = useState(currentUser?.username || '');
   const [savingUsername, setSavingUsername] = useState(false);
+  const [testingReminder, setTestingReminder] = useState(false);
+
+  const browserTz = useMemo(() => getBrowserTimeZone(), []);
 
   useEffect(() => {
     setUsernameInput(currentUser?.username || '');
@@ -58,19 +90,72 @@ export function SettingsScreen() {
 
   const updateSetting = async (patch: Partial<UserSettingsDTO>) => {
     if (!settings) return;
+    const prev = settings;
     const next = { ...settings, ...patch };
     setSettings(next);
     try {
-      await apiFetch('/api/v1/settings', {
+      const res = await apiFetch<{ ok: boolean; settings?: UserSettingsDTO }>('/api/v1/settings', {
         method: 'PATCH',
         body: JSON.stringify(patch),
       });
+      if (res.settings) {
+        setSettings(res.settings);
+      }
       showToast('Preferences saved', 'success');
-    } catch {
-      setSettings(settings);
-      showToast('Failed to save setting.', 'error');
+    } catch (err) {
+      setSettings(prev);
+      showToast(err instanceof Error ? err.message : 'Failed to save setting.', 'error');
     }
   };
+
+  const handleTestReminder = async () => {
+    if (testingReminder) return;
+    setTestingReminder(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; botDelivered: boolean; botError?: string }>(
+        '/api/v1/settings/test-streak-reminder',
+        { method: 'POST' }
+      );
+      if (res.botDelivered) {
+        showToast('Test reminder sent to Notifications & Telegram Bot!', 'success');
+      } else if (res.botError) {
+        showToast(`In-app reminder sent. Bot DM: ${res.botError}`, 'info');
+      } else {
+        showToast('Test reminder sent to your Notifications inbox.', 'success');
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to send test reminder.', 'error');
+    } finally {
+      setTestingReminder(false);
+    }
+  };
+
+  const reminderTime = settings?.streakReminderTime || '20:00';
+  const [reminderHour, reminderMinute] = reminderTime.split(':');
+
+  const minuteOptions: NPostSelectOption[] = useMemo(() => {
+    const set = new Set(BASE_MINUTE_VALUES);
+    if (reminderMinute && /^\d{2}$/.test(reminderMinute)) {
+      set.add(reminderMinute);
+    }
+    return Array.from(set)
+      .sort()
+      .map((m) => ({ value: m, label: m }));
+  }, [reminderMinute]);
+
+  const timezoneOptions: NPostSelectOption[] = useMemo(() => {
+    const list = new Set<string>([
+      ...(settings?.timezone ? [settings.timezone] : []),
+      browserTz,
+      ...COMMON_TIMEZONES,
+    ]);
+    return Array.from(list)
+      .filter(Boolean)
+      .map((tz) => ({
+        value: tz,
+        label: tz === browserTz ? `${tz} (Device)` : tz,
+      }));
+  }, [settings?.timezone, browserTz]);
 
   const isStaff = currentUser && currentUser.role !== 'USER';
 
@@ -238,7 +323,9 @@ export function SettingsScreen() {
                 <div>
                   <p className="text-white font-medium">Telegram Bot Reminders</p>
                   <p className="text-xs text-[#706B80]">
-                    {botUsername ? `Daily streak alerts via @${botUsername}` : 'Daily streak alerts via Telegram Bot'}
+                    {botUsername
+                      ? `Receive offline alerts & streak pushes via @${botUsername}`
+                      : 'Receive offline alerts & streak pushes via Telegram Bot'}
                   </p>
                 </div>
                 <input
@@ -248,6 +335,105 @@ export function SettingsScreen() {
                   className="w-4 h-4 accent-[#8B35F5]"
                 />
               </label>
+
+              {/* Daily Streak Push Reminder Time Settings */}
+              <div className="px-4 py-3.5 space-y-3">
+                <label className="flex items-center justify-between gap-3 cursor-pointer">
+                  <div className="min-w-0">
+                    <p className="text-white font-medium flex items-center gap-1.5">
+                      <BellRing className="w-4 h-4 text-[#B14AFF] shrink-0" />
+                      <span>Daily Streak Reminder</span>
+                    </p>
+                    <p className="text-xs text-[#706B80] mt-0.5">
+                      {settings.streakReminderEnabled
+                        ? `Push notification at ${reminderTime} (${settings.timezone}) for unchecked streaks`
+                        : 'Daily streak push reminder is paused'}
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    aria-label="Enable daily streak reminder"
+                    checked={settings.streakReminderEnabled}
+                    onChange={(e) =>
+                      updateSetting({
+                        streakReminderEnabled: e.target.checked,
+                        ...(settings.timezone === 'UTC' && browserTz !== 'UTC'
+                          ? { timezone: browserTz }
+                          : {}),
+                      })
+                    }
+                    className="w-4 h-4 accent-[#8B35F5] shrink-0"
+                  />
+                </label>
+
+                <div
+                  className={`rounded-xl bg-[#12101C] border border-white/[0.06] p-3 space-y-3 transition-opacity ${
+                    settings.streakReminderEnabled ? 'opacity-100' : 'opacity-50 pointer-events-none'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs text-[#A5A0B5]">
+                      <Clock className="w-3.5 h-3.5 text-[#D4A6FF]" />
+                      <span>Reminder Time</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <NPostSelect
+                        id="streak-reminder-hour"
+                        ariaLabel="Reminder hour"
+                        value={reminderHour || '20'}
+                        onChange={(hour) =>
+                          updateSetting({
+                            streakReminderTime: `${hour}:${reminderMinute || '00'}`,
+                            ...(settings.timezone === 'UTC' && browserTz !== 'UTC'
+                              ? { timezone: browserTz }
+                              : {}),
+                          })
+                        }
+                        options={HOUR_OPTIONS}
+                        buttonClassName="min-w-[66px] font-mono-num"
+                      />
+                      <span className="text-[#A5A0B5] font-mono-num font-semibold">:</span>
+                      <NPostSelect
+                        id="streak-reminder-minute"
+                        ariaLabel="Reminder minute"
+                        value={reminderMinute || '00'}
+                        onChange={(minute) =>
+                          updateSetting({
+                            streakReminderTime: `${reminderHour || '20'}:${minute}`,
+                            ...(settings.timezone === 'UTC' && browserTz !== 'UTC'
+                              ? { timezone: browserTz }
+                              : {}),
+                          })
+                        }
+                        options={minuteOptions}
+                        buttonClassName="min-w-[66px] font-mono-num"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/[0.06]">
+                    <span className="text-xs text-[#A5A0B5]">Local Timezone</span>
+                    <div className="flex items-center gap-1.5 max-w-full">
+                      <NPostSelect
+                        id="streak-reminder-timezone"
+                        ariaLabel="Reminder timezone"
+                        value={settings.timezone || 'UTC'}
+                        onChange={(tz) => updateSetting({ timezone: tz })}
+                        options={timezoneOptions}
+                        buttonClassName="max-w-[185px]"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleTestReminder}
+                        disabled={testingReminder}
+                        className="px-2.5 py-2 rounded-xl bg-[#251E3D] hover:bg-[#2E254B] border border-white/15 text-[11px] font-semibold text-[#D4A6FF] disabled:opacity-40 shrink-0"
+                      >
+                        {testingReminder ? 'Sending...' : 'Test'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
 
               <div className="px-4 py-3.5 flex items-center justify-between gap-3">
                 <div>

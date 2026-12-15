@@ -60,6 +60,9 @@ export interface UserSettingsDoc {
   notificationsStreaks: boolean;
   notificationsGifts: boolean;
   notificationsTelegramBot: boolean;
+  streakReminderEnabled?: boolean;
+  streakReminderTime?: string;
+  lastStreakReminderDayKey?: string | null;
   theme: 'OBSIDIAN_VIOLET' | 'MIDNIGHT_DARK';
   language: 'en' | 'id';
 }

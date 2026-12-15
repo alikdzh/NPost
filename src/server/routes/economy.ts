@@ -6,7 +6,8 @@ import { getPublicUserSummary } from '../db/queries';
 import { calculatePremiumExpiry, evaluateGiftTransfer, PREMIUM_PLANS } from '../core/economyRules';
 import { asyncHandler, rateLimit, requireActiveAccount, requireAuth } from '../middleware/auth';
 import { realtimeHub } from '../ws';
-import { dispatchNotification } from '../core/notifications';
+import { dispatchNotification, buildTelegramNotificationPayload, sendTelegramBotMessageDetailed } from '../core/notifications';
+import { getLocalClockParts, isValidIanaTimeZone, isValidReminderTime } from '../core/streakRules';
 import type { NotificationDTO } from '../../shared/types';
 
 const router = Router();
@@ -480,7 +481,10 @@ router.get(
   requireAuth,
   asyncHandler(async (req, res) => {
     const db = await getCollections();
-    const row = await db.user_settings.findOne({ _id: req.auth!.userId });
+    const [row, user] = await Promise.all([
+      db.user_settings.findOne({ _id: req.auth!.userId }),
+      db.users.findOne({ _id: req.auth!.userId }),
+    ]);
     res.json({
       settings: {
         privacyProfileVisibility: row?.privacyProfileVisibility || 'PUBLIC',
@@ -490,6 +494,12 @@ router.get(
         notificationsStreaks: row?.notificationsStreaks ?? true,
         notificationsGifts: row?.notificationsGifts ?? true,
         notificationsTelegramBot: row?.notificationsTelegramBot ?? true,
+        streakReminderEnabled: row?.streakReminderEnabled ?? true,
+        streakReminderTime:
+          row?.streakReminderTime && isValidReminderTime(row.streakReminderTime)
+            ? row.streakReminderTime
+            : '20:00',
+        timezone: user?.timezone || 'UTC',
         theme: row?.theme || 'OBSIDIAN_VIOLET',
         language: row?.language || 'en',
       },
@@ -505,6 +515,19 @@ const settingsSchema = z.object({
   notificationsStreaks: z.boolean().optional(),
   notificationsGifts: z.boolean().optional(),
   notificationsTelegramBot: z.boolean().optional(),
+  streakReminderEnabled: z.boolean().optional(),
+  streakReminderTime: z
+    .string()
+    .trim()
+    .refine((val) => isValidReminderTime(val), 'Reminder time must use 24-hour HH:MM format.')
+    .optional(),
+  timezone: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .refine((val) => isValidIanaTimeZone(val), 'Invalid timezone.')
+    .optional(),
   theme: z.enum(['OBSIDIAN_VIOLET', 'MIDNIGHT_DARK']).optional(),
   language: z.enum(['en', 'id']).optional(),
 });
@@ -515,26 +538,108 @@ router.patch(
   asyncHandler(async (req, res) => {
     const parsed = settingsSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid settings update.' });
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid settings update.' });
       return;
     }
     const db = await getCollections();
+    const userId = req.auth!.userId;
+    const { timezone, ...settingsPatch } = parsed.data;
+
     const updateSet: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(parsed.data)) {
+    for (const [k, v] of Object.entries(settingsPatch)) {
       if (v !== undefined) updateSet[k] = v;
+    }
+
+    if (timezone !== undefined) {
+      await db.users.updateOne({ _id: userId }, { $set: { timezone } });
+    }
+
+    if (parsed.data.streakReminderTime !== undefined) {
+      const effectiveTz = timezone || req.auth!.timezone || 'UTC';
+      const clock = getLocalClockParts(new Date(), effectiveTz);
+      const [h, m] = parsed.data.streakReminderTime.split(':').map(Number);
+      if (h * 60 + m > clock.minutesSinceMidnight) {
+        // User rescheduled to a later time today -> allow today's reminder to fire at new time
+        updateSet.lastStreakReminderDayKey = null;
+      }
     }
 
     if (Object.keys(updateSet).length > 0) {
       await db.user_settings.updateOne(
-        { _id: req.auth!.userId },
+        { _id: userId },
         {
           $set: updateSet,
-          $setOnInsert: { _id: req.auth!.userId, userId: req.auth!.userId },
+          $setOnInsert: { _id: userId, userId },
         },
         { upsert: true }
       );
     }
-    res.json({ ok: true });
+
+    const [row, user] = await Promise.all([
+      db.user_settings.findOne({ _id: userId }),
+      db.users.findOne({ _id: userId }),
+    ]);
+
+    res.json({
+      ok: true,
+      settings: {
+        privacyProfileVisibility: row?.privacyProfileVisibility || 'PUBLIC',
+        showStreakOnProfile: row?.showStreakOnProfile ?? true,
+        allowStreakInvites: row?.allowStreakInvites ?? true,
+        notificationsSocial: row?.notificationsSocial ?? true,
+        notificationsStreaks: row?.notificationsStreaks ?? true,
+        notificationsGifts: row?.notificationsGifts ?? true,
+        notificationsTelegramBot: row?.notificationsTelegramBot ?? true,
+        streakReminderEnabled: row?.streakReminderEnabled ?? true,
+        streakReminderTime:
+          row?.streakReminderTime && isValidReminderTime(row.streakReminderTime)
+            ? row.streakReminderTime
+            : '20:00',
+        timezone: user?.timezone || 'UTC',
+        theme: row?.theme || 'OBSIDIAN_VIOLET',
+        language: row?.language || 'en',
+      },
+    });
+  })
+);
+
+router.post(
+  '/settings/test-streak-reminder',
+  requireAuth,
+  rateLimit(6, 60_000),
+  asyncHandler(async (req, res) => {
+    const db = await getCollections();
+    const userId = req.auth!.userId;
+    const [user, settings] = await Promise.all([
+      db.users.findOne({ _id: userId }),
+      db.user_settings.findOne({ _id: userId }),
+    ]);
+    if (!user) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+
+    const reminderTime = settings?.streakReminderTime || '20:00';
+    const tz = user.timezone || 'UTC';
+    const notif = await dispatchNotification({
+      userId,
+      category: 'STREAK',
+      type: 'STREAK_DAILY_REMINDER',
+      title: 'Test Streak Reminder 🔥',
+      body: `Daily streak push reminders are set for ${reminderTime} (${tz}).`,
+      targetRoute: '/streak',
+    });
+
+    let botDelivered = false;
+    let botError: string | undefined;
+    if ((settings?.notificationsTelegramBot ?? true) && /^-?\d+$/.test(user.telegramId)) {
+      const payload = buildTelegramNotificationPayload(notif, user.telegramId);
+      const dm = await sendTelegramBotMessageDetailed(user.telegramId, payload);
+      botDelivered = dm.ok;
+      botError = dm.error;
+    }
+
+    res.json({ ok: true, botDelivered, botError });
   })
 );
 

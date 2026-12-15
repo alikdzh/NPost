@@ -203,3 +203,88 @@ export function computeAdminStreakSync(params: {
     userBNextLongest: Math.max(params.userBLongestStreak, longestDays),
   };
 }
+
+export function isValidReminderTime(value: string): boolean {
+  return /^([01]\d|2[0-3]):[0-5]\d$/.test(value.trim());
+}
+
+export function isValidIanaTimeZone(timeZone: string): boolean {
+  const trimmed = timeZone.trim();
+  if (!trimmed) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: trimmed });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function getLocalClockParts(
+  date: Date,
+  timeZone: string = 'UTC'
+): { dayKey: string; hhmm: string; minutesSinceMidnight: number } {
+  const safeZone = isValidIanaTimeZone(timeZone) ? timeZone : 'UTC';
+  const dayKey = getLocalDayKey(date, safeZone);
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: safeZone,
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(date);
+    const rawHour = Number(parts.find((p) => p.type === 'hour')?.value ?? '0');
+    const rawMinute = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
+    const hour = rawHour === 24 ? 0 : rawHour;
+    const minute = Number.isFinite(rawMinute) ? rawMinute : 0;
+    const hhmm = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+    return {
+      dayKey,
+      hhmm,
+      minutesSinceMidnight: hour * 60 + minute,
+    };
+  } catch {
+    const hour = date.getUTCHours();
+    const minute = date.getUTCMinutes();
+    return {
+      dayKey,
+      hhmm: `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`,
+      minutesSinceMidnight: hour * 60 + minute,
+    };
+  }
+}
+
+export function shouldSendDailyStreakReminder(params: {
+  now: Date;
+  timeZone: string;
+  reminderEnabled: boolean;
+  reminderTime: string;
+  notificationsStreaks?: boolean;
+  lastReminderDayKey?: string | null;
+  pendingStreaksCount: number;
+}): { shouldSend: boolean; dayKey: string; localHhmm: string } {
+  const clock = getLocalClockParts(params.now, params.timeZone || 'UTC');
+  if (
+    !params.reminderEnabled ||
+    params.notificationsStreaks === false ||
+    params.pendingStreaksCount <= 0
+  ) {
+    return { shouldSend: false, dayKey: clock.dayKey, localHhmm: clock.hhmm };
+  }
+
+  if (params.lastReminderDayKey === clock.dayKey) {
+    return { shouldSend: false, dayKey: clock.dayKey, localHhmm: clock.hhmm };
+  }
+
+  const normalizedTime = isValidReminderTime(params.reminderTime)
+    ? params.reminderTime.trim()
+    : '20:00';
+  const [targetH, targetM] = normalizedTime.split(':').map(Number);
+  const targetMinutes = targetH * 60 + targetM;
+
+  return {
+    shouldSend: clock.minutesSinceMidnight >= targetMinutes,
+    dayKey: clock.dayKey,
+    localHhmm: clock.hhmm,
+  };
+}
+

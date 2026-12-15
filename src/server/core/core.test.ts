@@ -15,8 +15,12 @@ import {
   computeAdminStreakSync,
   evaluateGroupCheckIn,
   evaluatePairCheckIn,
+  getLocalClockParts,
   getLocalDayKey,
   getPreviousDayKey,
+  isValidIanaTimeZone,
+  isValidReminderTime,
+  shouldSendDailyStreakReminder,
 } from './streakRules';
 import { calculatePremiumExpiry, evaluateGiftTransfer } from './economyRules';
 import {
@@ -27,6 +31,7 @@ import {
 } from './mediaValidation';
 import {
   buildTelegramNotificationPayload,
+  getPublicAppBaseUrl,
   isBotNotificationAllowed,
   isUserOpeningMiniApp,
   sendTelegramBotMessage,
@@ -474,6 +479,123 @@ test('computeAdminStreakSync sets lastCompletedDay cleanly and preserves user lo
   });
   assert.equal(doneToday.longestDays, 90);
   assert.equal(doneToday.lastCompletedDay, '2026-12-15');
+});
+
+test('Daily streak reminder time rules validate HH:MM, timezone clocks, and idempotency', () => {
+  assert.equal(isValidReminderTime('08:00'), true);
+  assert.equal(isValidReminderTime('23:59'), true);
+  assert.equal(isValidReminderTime('24:00'), false);
+  assert.equal(isValidReminderTime('8:00'), false);
+
+  assert.equal(isValidIanaTimeZone('Asia/Jakarta'), true);
+  assert.equal(isValidIanaTimeZone('Invalid/Zone'), false);
+
+  // 2026-12-15T13:05:00Z is 20:05 in Asia/Jakarta (UTC+7)
+  const utcNow = new Date('2026-12-15T13:05:00.000Z');
+  const jakartaClock = getLocalClockParts(utcNow, 'Asia/Jakarta');
+  assert.equal(jakartaClock.dayKey, '2026-12-15');
+  assert.equal(jakartaClock.hhmm, '20:05');
+
+  // Reminder configured for 20:00 should trigger at 20:05 when pending > 0
+  const due = shouldSendDailyStreakReminder({
+    now: utcNow,
+    timeZone: 'Asia/Jakarta',
+    reminderEnabled: true,
+    reminderTime: '20:00',
+    lastReminderDayKey: '2026-12-14',
+    pendingStreaksCount: 2,
+  });
+  assert.equal(due.shouldSend, true);
+
+  // Already reminded today -> should not send again
+  const alreadySent = shouldSendDailyStreakReminder({
+    now: utcNow,
+    timeZone: 'Asia/Jakarta',
+    reminderEnabled: true,
+    reminderTime: '20:00',
+    lastReminderDayKey: '2026-12-15',
+    pendingStreaksCount: 2,
+  });
+  assert.equal(alreadySent.shouldSend, false);
+
+  // Configured for 21:00 -> too early at 20:05
+  const tooEarly = shouldSendDailyStreakReminder({
+    now: utcNow,
+    timeZone: 'Asia/Jakarta',
+    reminderEnabled: true,
+    reminderTime: '21:00',
+    lastReminderDayKey: null,
+    pendingStreaksCount: 2,
+  });
+  assert.equal(tooEarly.shouldSend, false);
+
+  // Disabled or 0 pending streaks -> should not send
+  assert.equal(
+    shouldSendDailyStreakReminder({
+      now: utcNow,
+      timeZone: 'Asia/Jakarta',
+      reminderEnabled: false,
+      reminderTime: '20:00',
+      pendingStreaksCount: 2,
+    }).shouldSend,
+    false
+  );
+  assert.equal(
+    shouldSendDailyStreakReminder({
+      now: utcNow,
+      timeZone: 'Asia/Jakarta',
+      reminderEnabled: true,
+      reminderTime: '20:00',
+      pendingStreaksCount: 0,
+    }).shouldSend,
+    false
+  );
+});
+
+test('sendTelegramBotMessage retries without web_app buttons on 400 rejection and ignores placeholder APP_URL', async () => {
+  const prevAppUrl = process.env.APP_URL;
+  process.env.APP_URL = '"MY_APP_URL"';
+  assert.equal(getPublicAppBaseUrl(), null);
+  process.env.APP_URL = '"https://npost.vercel.app/"';
+  assert.equal(getPublicAppBaseUrl(), 'https://npost.vercel.app');
+  process.env.APP_URL = prevAppUrl;
+
+  const attempts: Array<Record<string, unknown>> = [];
+  const ok = await sendTelegramBotMessage(
+    '555666777',
+    {
+      text: '<b>Menu</b>',
+      parse_mode: 'HTML',
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: 'Open', web_app: { url: 'https://bad-preview.example' } }],
+          [{ text: 'Streaks', callback_data: 'cmd:streaks' }],
+        ],
+      },
+    },
+    {
+      botToken: '123:test',
+      fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        attempts.push(parsed);
+        if (attempts.length === 1) {
+          return new Response(
+            JSON.stringify({ ok: false, description: 'Bad Request: BUTTON_URL_INVALID' }),
+            { status: 400 }
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch,
+    }
+  );
+
+  assert.equal(ok, true);
+  assert.equal(attempts.length, 2);
+  const retryMarkup = attempts[1].reply_markup as {
+    inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+  };
+  assert.equal(retryMarkup.inline_keyboard.length, 1);
+  assert.equal(retryMarkup.inline_keyboard[0][0].callback_data, 'cmd:streaks');
 });
 
 

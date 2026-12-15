@@ -470,11 +470,25 @@ export function AdminSystemSettingsView() {
   const { showToast } = useNPostStore();
   const [tgStatus, setTgStatus] = useState<{
     botConfigured: boolean;
+    botReachable?: boolean;
+    botId?: string | null;
+    botError?: string | null;
     webhookSecretConfigured: boolean;
     botUsername: string;
+    configuredAppUrl?: string;
     webhookUrl: string;
+    pollingActive?: boolean;
+    isServerless?: boolean;
+    liveWebhook?: {
+      url: string;
+      pendingUpdateCount: number;
+      lastErrorDate: string | null;
+      lastErrorMessage: string | null;
+    } | null;
     commands?: { command: string; description: string }[];
+    recentEvents?: { updateId: number; eventType: string; processedAt: string }[];
   } | null>(null);
+  const [webhookBaseUrl, setWebhookBaseUrl] = useState('');
   const [settings, setSettings] = useState<{ key: string; value: string }[]>([]);
   const [dbStats, setDbStats] = useState<DatabaseStatsResponse | null>(null);
   const [wipeScope, setWipeScope] = useState<'all_cluster_dbs' | 'active'>('all_cluster_dbs');
@@ -482,6 +496,8 @@ export function AdminSystemSettingsView() {
   const [wiping, setWiping] = useState(false);
   const [syncingCommands, setSyncingCommands] = useState(false);
   const [registeringWebhook, setRegisteringWebhook] = useState(false);
+  const [enablingPolling, setEnablingPolling] = useState(false);
+  const [testingBot, setTestingBot] = useState(false);
 
   const loadAll = useCallback(async () => {
     const [tg, st, stats] = await Promise.all([
@@ -490,6 +506,12 @@ export function AdminSystemSettingsView() {
       apiFetch<DatabaseStatsResponse>('/api/v1/admin/database/stats').catch(() => null),
     ]);
     setTgStatus(tg);
+    if (tg) {
+      const origin = typeof window !== 'undefined' && window.location.origin.startsWith('https://')
+        ? window.location.origin
+        : '';
+      setWebhookBaseUrl((prev) => prev || tg.configuredAppUrl || origin);
+    }
     setSettings(st.settings);
     if (stats) setDbStats(stats);
   }, []);
@@ -540,11 +562,12 @@ export function AdminSystemSettingsView() {
     if (syncingCommands) return;
     setSyncingCommands(true);
     try {
-      const res = await apiFetch<{ ok: boolean; commandCount: number }>(
+      const res = await apiFetch<{ ok: boolean; commandCount?: number; commands?: unknown[] }>(
         '/api/v1/telegram/setup-commands',
         { method: 'POST' }
       );
-      showToast(`Synced ${res.commandCount} Telegram bot commands.`, 'success');
+      const count = res.commandCount ?? res.commands?.length ?? 0;
+      showToast(`Synced ${count} Telegram bot commands.`, 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to sync bot commands.', 'error');
     } finally {
@@ -558,7 +581,10 @@ export function AdminSystemSettingsView() {
     try {
       const res = await apiFetch<{ ok: boolean; webhookUrl: string }>(
         '/api/v1/telegram/setup-webhook',
-        { method: 'POST' }
+        {
+          method: 'POST',
+          body: JSON.stringify({ appUrl: webhookBaseUrl.trim() || undefined }),
+        }
       );
       showToast(`Registered webhook: ${res.webhookUrl}`, 'success');
       await loadAll();
@@ -569,15 +595,59 @@ export function AdminSystemSettingsView() {
     }
   };
 
+  const handleEnablePolling = async () => {
+    if (enablingPolling) return;
+    setEnablingPolling(true);
+    try {
+      await apiFetch<{ ok: boolean; pollingActive: boolean }>(
+        '/api/v1/telegram/setup-polling',
+        { method: 'POST' }
+      );
+      showToast('Switched bot to getUpdates polling mode.', 'success');
+      await loadAll();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to enable polling.', 'error');
+    } finally {
+      setEnablingPolling(false);
+    }
+  };
+
+  const handleTestBot = async () => {
+    if (testingBot) return;
+    setTestingBot(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; chatId: string }>('/api/v1/telegram/test-bot', {
+        method: 'POST',
+      });
+      showToast(`Sent test DM to Telegram ID ${res.chatId}`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Test bot message failed.', 'error');
+    } finally {
+      setTestingBot(false);
+    }
+  };
+
   return (
     <AdminShell title="System & Telegram Configuration">
       <div className="space-y-6">
         {tgStatus && (
           <div className="npost-card rounded-2xl p-5 space-y-4 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="font-display text-sm font-semibold text-white">
-                Telegram Bot & Webhook Integration
-              </h2>
+              <div>
+                <h2 className="font-display text-sm font-semibold text-white">
+                  Telegram Bot & Webhook Integration
+                </h2>
+                <p className="text-[#706B80] mt-0.5">
+                  Delivery mode:{' '}
+                  <span className="text-white font-medium">
+                    {tgStatus.pollingActive
+                      ? 'Node Long-Polling (getUpdates)'
+                      : tgStatus.liveWebhook?.url
+                        ? 'Webhook Active'
+                        : 'Inactive (Webhook not registered)'}
+                  </span>
+                </p>
+              </div>
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
@@ -585,34 +655,93 @@ export function AdminSystemSettingsView() {
                   disabled={!tgStatus.botConfigured || syncingCommands}
                   className="px-3 py-1.5 rounded-lg npost-gradient disabled:opacity-40 text-white font-semibold"
                 >
-                  {syncingCommands ? 'Syncing...' : 'Sync Bot Commands Menu'}
+                  {syncingCommands ? 'Syncing...' : 'Sync Commands'}
                 </button>
                 <button
                   type="button"
-                  onClick={handleRegisterWebhook}
-                  disabled={!tgStatus.botConfigured || registeringWebhook}
+                  onClick={handleTestBot}
+                  disabled={!tgStatus.botConfigured || testingBot}
                   className="px-3 py-1.5 rounded-lg bg-[#181525] border border-white/10 hover:border-[#B14AFF]/50 disabled:opacity-40 text-white font-semibold"
+                >
+                  {testingBot ? 'Sending...' : 'Send Test DM'}
+                </button>
+                {!tgStatus.isServerless && (
+                  <button
+                    type="button"
+                    onClick={handleEnablePolling}
+                    disabled={!tgStatus.botConfigured || enablingPolling || Boolean(tgStatus.pollingActive)}
+                    className="px-3 py-1.5 rounded-lg bg-[#181525] border border-white/10 hover:border-[#B14AFF]/50 disabled:opacity-40 text-white font-semibold"
+                  >
+                    {tgStatus.pollingActive
+                      ? 'Polling Active'
+                      : enablingPolling
+                        ? 'Starting...'
+                        : 'Use Polling'}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid sm:grid-cols-2 gap-3">
+              <div className="p-3 rounded-xl bg-[#12101C] border border-white/[0.06]">
+                <p className="text-[#706B80]">Bot Connection Status</p>
+                <p className="font-semibold text-white mt-1">
+                  {!tgStatus.botConfigured
+                    ? 'Unset (configure TELEGRAM_BOT_TOKEN in Secrets)'
+                    : tgStatus.botReachable
+                      ? `Online (${tgStatus.botUsername ? `@${tgStatus.botUsername}` : tgStatus.botId || 'Connected'})`
+                      : `Token set, API error: ${tgStatus.botError || 'Unreachable'}`}
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-[#12101C] border border-white/[0.06]">
+                <p className="text-[#706B80]">
+                  Live Telegram Webhook{' '}
+                  {tgStatus.liveWebhook ? `(${tgStatus.liveWebhook.pendingUpdateCount} pending)` : ''}
+                </p>
+                <p className="font-mono-num text-white mt-1 truncate">
+                  {tgStatus.liveWebhook?.url || 'Not registered on Telegram'}
+                </p>
+              </div>
+            </div>
+
+            {tgStatus.liveWebhook?.lastErrorMessage && (
+              <div className="p-3 rounded-xl bg-[#EF4444]/10 border border-[#EF4444]/35 text-[#FCA5A5]">
+                <p className="font-semibold">
+                  Last Telegram Webhook Error{' '}
+                  {tgStatus.liveWebhook.lastErrorDate
+                    ? `(${new Date(tgStatus.liveWebhook.lastErrorDate).toLocaleString()})`
+                    : ''}
+                </p>
+                <p className="font-mono-num mt-0.5 break-all">
+                  {tgStatus.liveWebhook.lastErrorMessage}
+                </p>
+              </div>
+            )}
+
+            <div className="p-3 rounded-xl bg-[#12101C] border border-white/[0.06] space-y-2">
+              <label htmlFor="admin-webhook-base-url" className="block text-[#A5A0B5]">
+                Public HTTPS App URL for Webhook Registration
+              </label>
+              <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                <input
+                  id="admin-webhook-base-url"
+                  type="url"
+                  value={webhookBaseUrl}
+                  onChange={(e) => setWebhookBaseUrl(e.target.value)}
+                  placeholder="https://your-npost-domain.vercel.app"
+                  className="flex-1 min-w-[200px] bg-[#181525] border border-white/10 rounded-xl px-3 py-2 text-white font-mono-num focus:outline-none focus:border-[#B14AFF]"
+                />
+                <button
+                  type="button"
+                  onClick={handleRegisterWebhook}
+                  disabled={!tgStatus.botConfigured || registeringWebhook || !webhookBaseUrl.trim()}
+                  className="px-3.5 py-2 rounded-xl bg-[#251E3D] border border-[#B14AFF]/40 hover:bg-[#2E254B] disabled:opacity-40 text-white font-semibold shrink-0"
                 >
                   {registeringWebhook ? 'Registering...' : 'Register Webhook'}
                 </button>
               </div>
             </div>
-            <div className="grid sm:grid-cols-2 gap-3">
-              <div className="p-3 rounded-xl bg-[#12101C] border border-white/[0.06]">
-                <p className="text-[#706B80]">Bot Token Status</p>
-                <p className="font-semibold text-white mt-1">
-                  {tgStatus.botConfigured
-                    ? `Configured (${tgStatus.botUsername ? `@${tgStatus.botUsername}` : 'TELEGRAM_BOT_TOKEN'})`
-                    : 'Unset (configure TELEGRAM_BOT_TOKEN in Secrets)'}
-                </p>
-              </div>
-              <div className="p-3 rounded-xl bg-[#12101C] border border-white/[0.06]">
-                <p className="text-[#706B80]">Webhook Endpoint</p>
-                <p className="font-mono-num text-white mt-1 truncate">
-                  {tgStatus.webhookUrl || '/api/v1/telegram/webhook'}
-                </p>
-              </div>
-            </div>
+
             {tgStatus.commands && tgStatus.commands.length > 0 && (
               <div className="p-3 rounded-xl bg-[#12101C] border border-white/[0.06] space-y-2">
                 <p className="text-[#706B80]">
@@ -627,6 +756,25 @@ export function AdminSystemSettingsView() {
                     >
                       /{cmd.command}
                     </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {tgStatus.recentEvents && tgStatus.recentEvents.length > 0 && (
+              <div className="p-3 rounded-xl bg-[#12101C] border border-white/[0.06] space-y-1.5">
+                <p className="text-[#706B80]">Recent Processed Updates</p>
+                <div className="space-y-1 max-h-28 overflow-y-auto">
+                  {tgStatus.recentEvents.slice(0, 6).map((ev) => (
+                    <div
+                      key={ev.updateId}
+                      className="flex items-center justify-between text-[11px] font-mono-num text-[#A5A0B5]"
+                    >
+                      <span>
+                        #{ev.updateId} · {ev.eventType}
+                      </span>
+                      <span>{new Date(ev.processedAt).toLocaleTimeString()}</span>
+                    </div>
                   ))}
                 </div>
               </div>

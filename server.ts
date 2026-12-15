@@ -4,6 +4,7 @@ import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import { createApiApp } from './src/server/app';
+import { startNodeBackgroundServices } from './src/server/core/botRuntime';
 import { realtimeHub } from './src/server/ws';
 
 async function startServer() {
@@ -32,6 +33,7 @@ async function startServer() {
   const port = Number(process.env.PORT || 3000);
   server.listen(port, '0.0.0.0', () => {
     console.log(`NPost unified server listening on http://0.0.0.0:${port}`);
+    startNodeBackgroundServices();
   });
 }
 

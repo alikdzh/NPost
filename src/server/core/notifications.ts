@@ -27,9 +27,33 @@ export function getTelegramBotToken(): string {
   return (process.env.TELEGRAM_BOT_TOKEN || '').trim().replace(/^["']|["']$/g, '').trim();
 }
 
+export function getPublicAppBaseUrl(): string | null {
+  const clean = (raw: string | undefined): string =>
+    (raw || '').trim().replace(/^["']|["']$/g, '').trim().replace(/\/+$/, '');
+
+  const appUrl = clean(process.env.APP_URL);
+  if (appUrl && appUrl !== 'MY_APP_URL' && appUrl.startsWith('https://')) {
+    return appUrl;
+  }
+
+  const vercelProd = clean(process.env.VERCEL_PROJECT_PRODUCTION_URL);
+  if (vercelProd) {
+    const normalized = vercelProd.startsWith('https://') ? vercelProd : `https://${vercelProd}`;
+    if (normalized.startsWith('https://')) return normalized;
+  }
+
+  const vercelUrl = clean(process.env.VERCEL_URL);
+  if (vercelUrl) {
+    const normalized = vercelUrl.startsWith('https://') ? vercelUrl : `https://${vercelUrl}`;
+    if (normalized.startsWith('https://')) return normalized;
+  }
+
+  return null;
+}
+
 export function getMiniAppPublicUrl(targetRoute?: string | null): string | null {
-  const rawBase = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
-  if (!rawBase.startsWith('https://')) return null;
+  const rawBase = getPublicAppBaseUrl();
+  if (!rawBase) return null;
   if (!targetRoute || !targetRoute.startsWith('/')) return rawBase;
   return `${rawBase}${targetRoute}`;
 }
@@ -58,7 +82,14 @@ export function isBotNotificationAllowed(
 }
 
 function resolveNotificationEmoji(type: string, category: NotificationDoc['category']): string {
-  if (type === 'STREAK_INVITE' || type === 'GROUP_REMINDER' || category === 'STREAK') return '🔥';
+  if (
+    type === 'STREAK_INVITE' ||
+    type === 'GROUP_REMINDER' ||
+    type === 'STREAK_DAILY_REMINDER' ||
+    category === 'STREAK'
+  ) {
+    return '🔥';
+  }
   if (type === 'LIKE') return '❤️';
   if (type === 'COMMENT') return '💬';
   if (type === 'FOLLOW') return '👤';
@@ -105,26 +136,106 @@ export function buildTelegramNotificationPayload(
   return payload;
 }
 
+function stripWebAppButtons(replyMarkup: unknown): Record<string, unknown> | undefined {
+  if (!replyMarkup || typeof replyMarkup !== 'object') return undefined;
+  const keyboard = (replyMarkup as { inline_keyboard?: unknown }).inline_keyboard;
+  if (!Array.isArray(keyboard)) return undefined;
+
+  const filteredRows = keyboard
+    .map((row) =>
+      Array.isArray(row)
+        ? row.filter((btn) => btn && typeof btn === 'object' && !('web_app' in btn))
+        : []
+    )
+    .filter((row) => row.length > 0);
+
+  if (filteredRows.length === 0) return undefined;
+  return { inline_keyboard: filteredRows };
+}
+
+export async function sendTelegramBotMessageDetailed(
+  chatId: string | number,
+  body: Record<string, unknown>,
+  options: { botToken?: string; fetchImpl?: typeof fetch } = {}
+): Promise<{ ok: boolean; error?: string }> {
+  const botToken = options.botToken ?? getTelegramBotToken();
+  if (!botToken) return { ok: false, error: 'TELEGRAM_BOT_TOKEN is not configured.' };
+  if (!chatId) return { ok: false, error: 'Missing Telegram chat_id.' };
+  const fetchFn = options.fetchImpl ?? fetch;
+
+  const postAttempt = async (payload: Record<string, unknown>) => {
+    const res = await fetchFn(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...payload, chat_id: chatId }),
+      signal: AbortSignal.timeout(5000),
+    });
+    const json = (await res.json().catch(() => ({}))) as { ok?: boolean; description?: string };
+    return {
+      ok: res.ok && json.ok !== false,
+      status: res.status,
+      description: json.description || res.statusText || `HTTP ${res.status}`,
+    };
+  };
+
+  try {
+    const first = await postAttempt(body);
+    if (first.ok) return { ok: true };
+
+    console.warn(`[npost-bot] sendMessage rejected (${first.status}): ${first.description}`);
+
+    // Retry without web_app buttons if Telegram rejected button URL / reply_markup
+    if (first.status === 400 && body.reply_markup) {
+      const safeMarkup = stripWebAppButtons(body.reply_markup);
+      const retryPayload = { ...body };
+      if (safeMarkup) {
+        retryPayload.reply_markup = safeMarkup;
+      } else {
+        delete retryPayload.reply_markup;
+      }
+      const second = await postAttempt(retryPayload);
+      if (second.ok) return { ok: true };
+
+      // If HTML formatting also failed, strip parse_mode and send plain text
+      if (second.status === 400 && retryPayload.parse_mode) {
+        const plainPayload = { ...retryPayload };
+        delete plainPayload.parse_mode;
+        if (typeof plainPayload.text === 'string') {
+          plainPayload.text = plainPayload.text.replace(/<[^>]+>/g, '');
+        }
+        const third = await postAttempt(plainPayload);
+        if (third.ok) return { ok: true };
+        return { ok: false, error: third.description };
+      }
+      return { ok: false, error: second.description };
+    }
+
+    if (first.status === 400 && body.parse_mode) {
+      const plainPayload = { ...body };
+      delete plainPayload.parse_mode;
+      if (typeof plainPayload.text === 'string') {
+        plainPayload.text = plainPayload.text.replace(/<[^>]+>/g, '');
+      }
+      const retryPlain = await postAttempt(plainPayload);
+      if (retryPlain.ok) return { ok: true };
+      return { ok: false, error: retryPlain.description };
+    }
+
+    return { ok: false, error: first.description };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Network error calling Telegram sendMessage.';
+    console.warn(`[npost-bot] sendMessage exception: ${msg}`);
+    return { ok: false, error: msg };
+  }
+}
+
 export async function sendTelegramBotMessage(
   chatId: string | number,
   body: Record<string, unknown>,
   options: { botToken?: string; fetchImpl?: typeof fetch } = {}
 ): Promise<boolean> {
-  const botToken = options.botToken ?? getTelegramBotToken();
-  if (!botToken || !chatId) return false;
-  const fetchFn = options.fetchImpl ?? fetch;
-
-  try {
-    const res = await fetchFn(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...body, chat_id: chatId }),
-      signal: AbortSignal.timeout(3000),
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
+  const res = await sendTelegramBotMessageDetailed(chatId, body, options);
+  return res.ok;
 }
 
 export async function deliverTelegramNotificationsForOfflineUsers(
