@@ -473,12 +473,15 @@ export function AdminSystemSettingsView() {
     webhookSecretConfigured: boolean;
     botUsername: string;
     webhookUrl: string;
+    commands?: { command: string; description: string }[];
   } | null>(null);
   const [settings, setSettings] = useState<{ key: string; value: string }[]>([]);
   const [dbStats, setDbStats] = useState<DatabaseStatsResponse | null>(null);
   const [wipeScope, setWipeScope] = useState<'all_cluster_dbs' | 'active'>('all_cluster_dbs');
   const [wipeConfirm, setWipeConfirm] = useState('');
   const [wiping, setWiping] = useState(false);
+  const [syncingCommands, setSyncingCommands] = useState(false);
+  const [registeringWebhook, setRegisteringWebhook] = useState(false);
 
   const loadAll = useCallback(async () => {
     const [tg, st, stats] = await Promise.all([
@@ -533,20 +536,73 @@ export function AdminSystemSettingsView() {
     }
   };
 
+  const handleSyncCommands = async () => {
+    if (syncingCommands) return;
+    setSyncingCommands(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; commandCount: number }>(
+        '/api/v1/telegram/setup-commands',
+        { method: 'POST' }
+      );
+      showToast(`Synced ${res.commandCount} Telegram bot commands.`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to sync bot commands.', 'error');
+    } finally {
+      setSyncingCommands(false);
+    }
+  };
+
+  const handleRegisterWebhook = async () => {
+    if (registeringWebhook) return;
+    setRegisteringWebhook(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; webhookUrl: string }>(
+        '/api/v1/telegram/setup-webhook',
+        { method: 'POST' }
+      );
+      showToast(`Registered webhook: ${res.webhookUrl}`, 'success');
+      await loadAll();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to register webhook.', 'error');
+    } finally {
+      setRegisteringWebhook(false);
+    }
+  };
+
   return (
     <AdminShell title="System & Telegram Configuration">
       <div className="space-y-6">
         {tgStatus && (
-          <div className="npost-card rounded-2xl p-5 space-y-3 text-xs">
-            <h2 className="font-display text-sm font-semibold text-white">
-              Telegram Bot & Webhook Integration
-            </h2>
+          <div className="npost-card rounded-2xl p-5 space-y-4 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-display text-sm font-semibold text-white">
+                Telegram Bot & Webhook Integration
+              </h2>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleSyncCommands}
+                  disabled={!tgStatus.botConfigured || syncingCommands}
+                  className="px-3 py-1.5 rounded-lg npost-gradient disabled:opacity-40 text-white font-semibold"
+                >
+                  {syncingCommands ? 'Syncing...' : 'Sync Bot Commands Menu'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRegisterWebhook}
+                  disabled={!tgStatus.botConfigured || registeringWebhook}
+                  className="px-3 py-1.5 rounded-lg bg-[#181525] border border-white/10 hover:border-[#B14AFF]/50 disabled:opacity-40 text-white font-semibold"
+                >
+                  {registeringWebhook ? 'Registering...' : 'Register Webhook'}
+                </button>
+              </div>
+            </div>
             <div className="grid sm:grid-cols-2 gap-3">
               <div className="p-3 rounded-xl bg-[#12101C] border border-white/[0.06]">
                 <p className="text-[#706B80]">Bot Token Status</p>
                 <p className="font-semibold text-white mt-1">
                   {tgStatus.botConfigured
-                    ? 'Configured via TELEGRAM_BOT_TOKEN'
+                    ? `Configured (${tgStatus.botUsername ? `@${tgStatus.botUsername}` : 'TELEGRAM_BOT_TOKEN'})`
                     : 'Unset (configure TELEGRAM_BOT_TOKEN in Secrets)'}
                 </p>
               </div>
@@ -557,6 +613,24 @@ export function AdminSystemSettingsView() {
                 </p>
               </div>
             </div>
+            {tgStatus.commands && tgStatus.commands.length > 0 && (
+              <div className="p-3 rounded-xl bg-[#12101C] border border-white/[0.06] space-y-2">
+                <p className="text-[#706B80]">
+                  Interactive Bot Commands ({tgStatus.commands.length})
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {tgStatus.commands.map((cmd) => (
+                    <span
+                      key={cmd.command}
+                      title={cmd.description}
+                      className="px-2 py-1 rounded-md bg-[#181525] border border-white/[0.06] font-mono-num text-[11px] text-[#C89BFF]"
+                    >
+                      /{cmd.command}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 

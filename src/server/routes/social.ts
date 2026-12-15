@@ -12,7 +12,8 @@ import {
   parseAndValidateMediaBuffer,
 } from '../core/mediaValidation';
 import { realtimeHub } from '../ws';
-import type { CommentDTO } from '../../shared/types';
+import { dispatchNotification } from '../core/notifications';
+import type { CommentDTO, UserSearchResultDTO } from '../../shared/types';
 
 const router = Router();
 
@@ -258,21 +259,16 @@ router.post(
         createdAt: nowIso,
       });
       if (post.authorId !== userId) {
-        await db.notifications.insertOne({
-          _id: `n_${crypto.randomUUID().slice(0, 10)}`,
+        await dispatchNotification({
           userId: post.authorId,
           category: 'SOCIAL',
           type: 'LIKE',
           actorId: userId,
           title: `${req.auth!.displayName} liked your post`,
           body: 'Liked your moment on NPost.',
-          invitationId: null,
-          invitationType: null,
           targetRoute: `/post/${postId}`,
-          isRead: false,
           createdAt: nowIso,
         });
-        realtimeHub.broadcast({ type: 'NOTIFICATION_NEW', payload: { userId: post.authorId } });
       }
     }
 
@@ -372,18 +368,14 @@ router.post(
     });
 
     if (post.authorId !== req.auth!.userId) {
-      await db.notifications.insertOne({
-        _id: `n_${crypto.randomUUID().slice(0, 10)}`,
+      await dispatchNotification({
         userId: post.authorId,
         category: 'SOCIAL',
         type: 'COMMENT',
         actorId: req.auth!.userId,
         title: `${req.auth!.displayName} commented`,
         body: parsed.data.content,
-        invitationId: null,
-        invitationType: null,
         targetRoute: `/post/${postId}`,
-        isRead: false,
         createdAt,
       });
     }
@@ -837,18 +829,14 @@ router.post(
         { $setOnInsert: { _id: followId, followerId: viewerId, followingId: targetId, createdAt: nowIso } },
         { upsert: true }
       );
-      await db.notifications.insertOne({
-        _id: `n_${crypto.randomUUID().slice(0, 10)}`,
+      await dispatchNotification({
         userId: targetId,
         category: 'SOCIAL',
         type: 'FOLLOW',
         actorId: viewerId,
         title: `${req.auth!.displayName} followed you`,
         body: 'Started following your streak journey.',
-        invitationId: null,
-        invitationType: null,
         targetRoute: `/profile/${req.auth!.username}`,
-        isRead: false,
         createdAt: nowIso,
       });
     }
@@ -949,8 +937,11 @@ router.get(
       status: 'ACTIVE',
     };
     if (q) {
-      const safeRegex = escapeMongoRegex(q);
+      const cleanQ = q.replace(/^@+/, '').trim() || q;
+      const safeRegex = escapeMongoRegex(cleanQ);
       userFilter.$or = [
+        { _id: cleanQ },
+        { telegramId: { $regex: safeRegex, $options: 'i' } },
         { username: { $regex: safeRegex, $options: 'i' } },
         { displayName: { $regex: safeRegex, $options: 'i' } },
         { categoryLabel: { $regex: safeRegex, $options: 'i' } },
@@ -989,6 +980,66 @@ router.get(
       : [];
 
     res.json({ trendingTopics, people, matchingPosts });
+  })
+);
+
+router.get(
+  '/users/search',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const rawQ = String(req.query.q || '').trim().slice(0, 80);
+    const q = rawQ.replace(/^@+/, '').trim();
+    const limit = Math.min(30, Math.max(1, Number(req.query.limit || 20)));
+    const viewerId = req.auth!.userId;
+    const db = await getCollections();
+
+    const [blockedByMe, blockedMe] = await Promise.all([
+      db.user_blocks.find({ blockerId: viewerId }).toArray(),
+      db.user_blocks.find({ blockedId: viewerId }).toArray(),
+    ]);
+    const excludedIds = Array.from(
+      new Set([
+        viewerId,
+        ...blockedByMe.map((b) => b.blockedId),
+        ...blockedMe.map((b) => b.blockerId),
+      ])
+    );
+
+    const filter: Record<string, unknown> = {
+      _id: { $nin: excludedIds },
+      status: 'ACTIVE',
+    };
+
+    if (q) {
+      const safeRegex = escapeMongoRegex(q);
+      filter.$or = [
+        { _id: q },
+        { telegramId: { $regex: safeRegex, $options: 'i' } },
+        { username: { $regex: safeRegex, $options: 'i' } },
+        { displayName: { $regex: safeRegex, $options: 'i' } },
+      ];
+    }
+
+    const matchedUsers = await db.users
+      .find(filter)
+      .sort({ currentStreakDays: -1, createdAt: -1 })
+      .limit(limit)
+      .toArray();
+
+    const users = (
+      await Promise.all(
+        matchedUsers.map(async (u): Promise<UserSearchResultDTO | null> => {
+          const summary = await getPublicUserSummary(u._id);
+          if (!summary) return null;
+          return {
+            ...summary,
+            telegramId: u.telegramId,
+          };
+        })
+      )
+    ).filter((u): u is UserSearchResultDTO => u !== null);
+
+    res.json({ users });
   })
 );
 

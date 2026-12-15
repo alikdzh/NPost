@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Flame, Heart, Plus, UserPlus, Users } from 'lucide-react';
-import type { CoupleStreakDTO, FriendStreakDTO, GroupStreakDTO, PublicUserSummary } from '../shared/types';
+import { Flame, Heart, Plus, Search, UserPlus, Users, X } from 'lucide-react';
+import type {
+  CoupleStreakDTO,
+  FriendStreakDTO,
+  GroupStreakDTO,
+  UserSearchResultDTO,
+} from '../shared/types';
 import { apiFetch } from '../lib/api';
 import { useNPostStore } from '../stores/useNPostStore';
 import { AppShell } from '../components/layout/AppShell';
@@ -16,7 +21,9 @@ export function ConnectionsScreen() {
   const [groups, setGroups] = useState<GroupStreakDTO[]>([]);
   const [loading, setLoading] = useState(true);
   const [inviteOpen, setInviteOpen] = useState(false);
-  const [candidates, setCandidates] = useState<PublicUserSummary[]>([]);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchingUsers, setSearchingUsers] = useState(false);
+  const [candidates, setCandidates] = useState<UserSearchResultDTO[]>([]);
   const [inviteType, setInviteType] = useState<'FRIEND' | 'COUPLE'>('FRIEND');
 
   const loadConnections = useCallback(async () => {
@@ -41,17 +48,37 @@ export function ConnectionsScreen() {
     loadConnections();
   }, [loadConnections]);
 
-  const openInviteModal = async () => {
+  const openInviteModal = () => {
+    setSearchQuery('');
     setInviteOpen(true);
-    try {
-      const res = await apiFetch<{ people?: PublicUserSummary[] }>('/api/v1/explore');
-      setCandidates(Array.isArray(res.people) ? res.people : []);
-    } catch {
-      setCandidates([]);
-    }
   };
 
-  const sendInvite = async (person: PublicUserSummary) => {
+  useEffect(() => {
+    if (!inviteOpen) return;
+    let cancelled = false;
+    setSearchingUsers(true);
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await apiFetch<{ users?: UserSearchResultDTO[] }>(
+          `/api/v1/users/search?q=${encodeURIComponent(searchQuery.trim())}&limit=20`
+        );
+        if (!cancelled) {
+          setCandidates(Array.isArray(res.users) ? res.users : []);
+        }
+      } catch {
+        if (!cancelled) setCandidates([]);
+      } finally {
+        if (!cancelled) setSearchingUsers(false);
+      }
+    }, 200);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [inviteOpen, searchQuery]);
+
+  const sendInvite = async (person: UserSearchResultDTO) => {
     try {
       await apiFetch('/api/v1/streaks/invitations', {
         method: 'POST',
@@ -270,30 +297,64 @@ export function ConnectionsScreen() {
               ))}
             </div>
 
+            <div className="relative">
+              <Search className="w-4 h-4 text-[#706B80] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search by name, @username, or ID..."
+                aria-label="Search user by name, username, or ID"
+                className="w-full bg-[#181525] border border-white/10 rounded-xl pl-9 pr-9 py-2.5 text-xs text-white placeholder-[#706B80] focus:outline-none focus:border-[#B14AFF]"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  aria-label="Clear search"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#706B80] hover:text-white p-1"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
             <div className="max-h-64 overflow-y-auto divide-y divide-white/[0.06]">
-              {candidates.map((p) => (
-                <div key={p.id} className="py-2.5 flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <UserAvatar user={p} size="sm" />
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1">
-                        <span className="text-xs font-semibold text-white truncate">
-                          {p.displayName}
+              {searchingUsers ? (
+                <p className="py-6 text-center text-xs text-[#A5A0B5]">Searching users...</p>
+              ) : candidates.length === 0 ? (
+                <p className="py-6 text-center text-xs text-[#706B80]">
+                  {searchQuery.trim()
+                    ? `No users found matching "${searchQuery.trim()}". Try a name, @username, or Telegram ID.`
+                    : 'No other active users available to invite right now.'}
+                </p>
+              ) : (
+                candidates.map((p) => (
+                  <div key={p.id} className="py-2.5 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <UserAvatar user={p} size="sm" />
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1">
+                          <span className="text-xs font-semibold text-white truncate">
+                            {p.displayName}
+                          </span>
+                          <RoleBadge role={p.role} />
+                        </div>
+                        <span className="text-[11px] text-[#706B80] block truncate">
+                          @{p.username} · ID: <span className="font-mono-num">{p.telegramId}</span>
                         </span>
-                        <RoleBadge role={p.role} />
                       </div>
-                      <span className="text-[11px] text-[#706B80]">@{p.username}</span>
                     </div>
+                    <button
+                      type="button"
+                      onClick={() => sendInvite(p)}
+                      className="px-3 py-1.5 rounded-lg npost-gradient text-xs font-semibold text-white shrink-0"
+                    >
+                      Invite
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => sendInvite(p)}
-                    className="px-3 py-1.5 rounded-lg npost-gradient text-xs font-semibold text-white shrink-0"
-                  >
-                    Invite
-                  </button>
-                </div>
-              ))}
+                ))
+              )}
             </div>
           </div>
         </div>

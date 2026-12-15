@@ -2,6 +2,13 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import { getCollections, isDuplicateKeyError } from '../db/database';
 import { asyncHandler, requireAuth, requirePermission } from '../middleware/auth';
+import { dispatchNotification, getTelegramBotToken } from '../core/notifications';
+import {
+  BOT_COMMAND_DEFINITIONS,
+  handleTelegramWebhookUpdate,
+  syncTelegramBotCommands,
+  type TelegramUpdatePayload,
+} from '../core/telegramBot';
 
 const router = Router();
 
@@ -9,7 +16,7 @@ const router = Router();
  * Telegram Bot API Webhook endpoint:
  * - Validates X-Telegram-Bot-Api-Secret-Token against TELEGRAM_WEBHOOK_SECRET when configured
  * - Ensures idempotent update_id processing via telegram_webhook_events
- * - Handles /start and Telegram Stars successful_payment callbacks
+ * - Handles interactive commands, inline callback queries, and Telegram Stars successful_payment callbacks
  */
 router.post(
   '/webhook',
@@ -28,21 +35,7 @@ router.post(
       }
     }
 
-    const update = req.body as {
-      update_id?: number;
-      message?: {
-        chat?: { id: number; type: string; title?: string };
-        from?: { id: number; first_name?: string; username?: string };
-        text?: string;
-        successful_payment?: {
-          currency: string;
-          total_amount: number;
-          invoice_payload: string;
-          telegram_payment_charge_id: string;
-        };
-      };
-      pre_checkout_query?: { id: string };
-    };
+    const update = req.body as TelegramUpdatePayload;
 
     if (!update || typeof update.update_id !== 'number') {
       res.status(400).json({ error: 'Invalid Telegram update payload.' });
@@ -54,9 +47,11 @@ router.post(
       ? 'pre_checkout_query'
       : update.message?.successful_payment
         ? 'successful_payment'
-        : update.message?.text?.startsWith('/')
-          ? 'command'
-          : 'message';
+        : update.callback_query
+          ? 'callback_query'
+          : update.message?.text?.startsWith('/')
+            ? 'command'
+            : 'message';
 
     try {
       await db.telegram_webhook_events.insertOne({
@@ -74,10 +69,7 @@ router.post(
       throw err;
     }
 
-    const botToken = (process.env.TELEGRAM_BOT_TOKEN || '')
-      .trim()
-      .replace(/^["']|["']$/g, '')
-      .trim();
+    const botToken = getTelegramBotToken();
 
     if (update.pre_checkout_query && botToken) {
       await fetch(`https://api.telegram.org/bot${botToken}/answerPreCheckoutQuery`, {
@@ -131,6 +123,16 @@ router.post(
               subtitle: 'Verified',
               createdAt: nowIso,
             });
+
+            await dispatchNotification({
+              userId: meta.userId,
+              category: 'SYSTEM',
+              type: 'COIN_TOPUP',
+              title: `+${coins.toLocaleString()} NPost Coins ditambahkan!`,
+              body: 'Pembelian koin via Telegram Stars berhasil diverifikasi.',
+              targetRoute: '/wallet',
+              createdAt: nowIso,
+            });
           }
         }
       } catch {
@@ -138,22 +140,80 @@ router.post(
       }
     }
 
-    if (update.message?.text?.startsWith('/start') && update.message.chat && botToken) {
-      const appUrl = process.env.APP_URL || 'https://t.me';
-      await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chat_id: update.message.chat.id,
-          text: 'Welcome to NPost! Build daily streaks with friends, couples, and groups inside Telegram.',
-          reply_markup: {
-            inline_keyboard: [[{ text: 'Open NPost Mini App', web_app: { url: appUrl } }]],
-          },
-        }),
-      }).catch(() => undefined);
+    const handled = await handleTelegramWebhookUpdate(update, { botToken });
+    res.json({ ok: true, eventType: handled.eventType || eventType, action: handled.handledAction });
+  })
+);
+
+router.post(
+  '/setup-commands',
+  requireAuth,
+  requirePermission('telegram.configure'),
+  asyncHandler(async (_req, res) => {
+    const botToken = getTelegramBotToken();
+    if (!botToken) {
+      res.status(400).json({ error: 'TELEGRAM_BOT_TOKEN is not configured.' });
+      return;
     }
 
-    res.json({ ok: true, eventType });
+    const ok = await syncTelegramBotCommands({ botToken });
+    if (!ok) {
+      res.status(502).json({ error: 'Failed to sync commands with Telegram Bot API.' });
+      return;
+    }
+    res.json({ ok: true, commands: BOT_COMMAND_DEFINITIONS });
+  })
+);
+
+router.post(
+  '/setup-webhook',
+  requireAuth,
+  requirePermission('telegram.configure'),
+  asyncHandler(async (req, res) => {
+    const botToken = getTelegramBotToken();
+    if (!botToken) {
+      res.status(400).json({ error: 'TELEGRAM_BOT_TOKEN is not configured.' });
+      return;
+    }
+
+    const baseUrl = String(req.body?.appUrl || process.env.APP_URL || '')
+      .trim()
+      .replace(/\/+$/, '');
+    if (!baseUrl.startsWith('https://')) {
+      res.status(400).json({
+        error: 'A public https:// APP_URL is required to register a Telegram Bot webhook.',
+      });
+      return;
+    }
+
+    const webhookUrl = `${baseUrl}/api/v1/telegram/webhook`;
+    const secret = (process.env.TELEGRAM_WEBHOOK_SECRET || '')
+      .trim()
+      .replace(/^["']|["']$/g, '')
+      .trim();
+
+    const bodyPayload: Record<string, unknown> = {
+      url: webhookUrl,
+      allowed_updates: ['message', 'callback_query', 'pre_checkout_query'],
+    };
+    if (secret) {
+      bodyPayload.secret_token = secret;
+    }
+
+    const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/setWebhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(bodyPayload),
+      signal: AbortSignal.timeout(5000),
+    });
+    const tgJson = (await tgRes.json().catch(() => ({}))) as { ok?: boolean; description?: string };
+    if (!tgRes.ok || !tgJson.ok) {
+      res.status(502).json({ error: tgJson.description || 'Failed to register webhook with Telegram.' });
+      return;
+    }
+
+    await syncTelegramBotCommands({ botToken }).catch(() => false);
+    res.json({ ok: true, webhookUrl });
   })
 );
 
@@ -176,6 +236,7 @@ router.get(
         botSetting?.value ||
         '',
       webhookUrl: `${process.env.APP_URL || ''}/api/v1/telegram/webhook`,
+      commands: BOT_COMMAND_DEFINITIONS,
       recentEvents: events.map((e) => ({
         updateId: e.updateId,
         eventType: e.eventType,

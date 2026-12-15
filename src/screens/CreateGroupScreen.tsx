@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Check, Minus, Plus } from 'lucide-react';
-import type { PublicUserSummary } from '../shared/types';
+import { Check, Minus, Plus, Search, X } from 'lucide-react';
+import type { UserSearchResultDTO } from '../shared/types';
 import { apiFetch } from '../lib/api';
 import { useNPostStore } from '../stores/useNPostStore';
 import { AppShell } from '../components/layout/AppShell';
@@ -12,15 +12,27 @@ export function CreateGroupScreen() {
   const [description, setDescription] = useState('');
   const [visibility, setVisibility] = useState<'PUBLIC' | 'INVITE_ONLY'>('PUBLIC');
   const [minMembersPerDay, setMinMembersPerDay] = useState(3);
-  const [people, setPeople] = useState<PublicUserSummary[]>([]);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [people, setPeople] = useState<UserSearchResultDTO[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
-    apiFetch<{ people: PublicUserSummary[] }>('/api/v1/explore')
-      .then((res) => setPeople(res.people.slice(0, 8)))
-      .catch(() => undefined);
-  }, []);
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      apiFetch<{ users?: UserSearchResultDTO[] }>(
+        `/api/v1/users/search?q=${encodeURIComponent(searchQuery.trim())}&limit=12`
+      )
+        .then((res) => {
+          if (!cancelled) setPeople(Array.isArray(res.users) ? res.users : []);
+        })
+        .catch(() => undefined);
+    }, 200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [searchQuery]);
 
   const toggleInvite = (id: string) => {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -147,30 +159,60 @@ export function CreateGroupScreen() {
           </div>
         </div>
 
-        <div className="space-y-2">
+        <div className="space-y-2.5">
           <span className="block text-[11px] font-semibold tracking-wider uppercase text-[#706B80]">
             Invite People ({selectedIds.length} selected)
           </span>
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-[#706B80] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search by name, @username, or ID..."
+              aria-label="Search group members by name, username, or ID"
+              className="w-full bg-[#181525] border border-white/10 rounded-xl pl-8 pr-8 py-2 text-xs text-white placeholder-[#706B80] focus:outline-none focus:border-[#B14AFF]"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                aria-label="Clear group member search"
+                onClick={() => setSearchQuery('')}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#706B80] hover:text-white"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
           <div className="flex items-center gap-2 overflow-x-auto pb-1">
-            {people.map((p) => {
-              const selected = selectedIds.includes(p.id);
-              return (
-                <button
-                  key={p.id}
-                  type="button"
-                  onClick={() => toggleInvite(p.id)}
-                  className={`flex items-center gap-2 px-3 py-2 rounded-xl border shrink-0 transition-colors ${
-                    selected
-                      ? 'bg-[#8B35F5]/20 border-[#B14AFF] text-white'
-                      : 'bg-[#181525] border-white/10 text-[#A5A0B5]'
-                  }`}
-                >
-                  <UserAvatar user={p} size="xs" />
-                  <span className="text-xs font-medium">{p.displayName.split(' ')[0]}</span>
-                  {selected && <Check className="w-3.5 h-3.5 text-[#B14AFF]" />}
-                </button>
-              );
-            })}
+            {people.length === 0 ? (
+              <p className="text-xs text-[#706B80] py-1">No matching users found.</p>
+            ) : (
+              people.map((p) => {
+                const selected = selectedIds.includes(p.id);
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => toggleInvite(p.id)}
+                    className={`flex items-center gap-2 px-3 py-2 rounded-xl border shrink-0 transition-colors ${
+                      selected
+                        ? 'bg-[#8B35F5]/20 border-[#B14AFF] text-white'
+                        : 'bg-[#181525] border-white/10 text-[#A5A0B5]'
+                    }`}
+                  >
+                    <UserAvatar user={p} size="xs" />
+                    <div className="text-left">
+                      <span className="text-xs font-medium block">{p.displayName.split(' ')[0]}</span>
+                      <span className="text-[10px] text-[#706B80] font-mono-num block">
+                        ID: {p.telegramId}
+                      </span>
+                    </div>
+                    {selected && <Check className="w-3.5 h-3.5 text-[#B14AFF]" />}
+                  </button>
+                );
+              })
+            )}
           </div>
         </div>
 

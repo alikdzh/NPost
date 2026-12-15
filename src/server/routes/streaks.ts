@@ -1,16 +1,12 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
-import { getCollections, isDuplicateKeyError } from '../db/database';
+import { getCollections } from '../db/database';
 import { getPublicUserSummary } from '../db/queries';
-import {
-  evaluateGroupCheckIn,
-  evaluatePairCheckIn,
-  getLocalDayKey,
-  getNextMilestone,
-} from '../core/streakRules';
+import { getLocalDayKey, getNextMilestone } from '../core/streakRules';
+import { performStreakCheckIn, respondToStreakInvitation } from '../core/streakService';
+import { dispatchNotification, dispatchNotificationsBatch } from '../core/notifications';
 import { asyncHandler, rateLimit, requireActiveAccount, requireAuth } from '../middleware/auth';
-import { realtimeHub } from '../ws';
 import type {
   CoupleStreakDTO,
   FriendStreakDTO,
@@ -281,243 +277,27 @@ router.post(
   rateLimit(20, 60_000),
   asyncHandler(async (req, res) => {
     const type = String(req.params.type).toUpperCase();
-    const streakId = String(req.params.id);
-    const userId = req.auth!.userId;
-    const dayKey = getLocalDayKey(new Date(), req.auth!.timezone);
-    const nowIso = new Date().toISOString();
-
     if (type !== 'FRIEND' && type !== 'COUPLE' && type !== 'GROUP') {
       res.status(400).json({ error: 'Invalid streak type.' });
       return;
     }
 
-    const db = await getCollections();
-
-    if (type === 'FRIEND' || type === 'COUPLE') {
-      const pairCol = type === 'FRIEND' ? db.friend_streaks : db.couple_streaks;
-      const row = await pairCol.findOne({ _id: streakId });
-      if (!row || (row.userAId !== userId && row.userBId !== userId)) {
-        res.status(404).json({ error: 'Streak not found.' });
-        return;
-      }
-
-      const actorIsA = row.userAId === userId;
-      const [checkedA, checkedB] = await Promise.all([
-        db.streak_checkins.findOne({ _id: `${type}__${streakId}__${row.userAId}__${dayKey}` }),
-        db.streak_checkins.findOne({ _id: `${type}__${streakId}__${row.userBId}__${dayKey}` }),
-      ]);
-
-      const evalRes = evaluatePairCheckIn({
-        currentDays: row.currentDays,
-        longestDays: row.longestDays,
-        lastCompletedDayKey: row.lastCompletedDay,
-        todayDayKey: dayKey,
-        userACheckedToday: Boolean(checkedA),
-        userBCheckedToday: Boolean(checkedB),
-        actorIsA,
-      });
-
-      if (evalRes.alreadyCheckedIn) {
-        res.json({
-          alreadyCheckedIn: true,
-          streakAdvanced: false,
-          newDays: row.currentDays,
-          coinsAwarded: 0,
-          milestoneUnlocked: null,
-        });
-        return;
-      }
-
-      try {
-        await db.streak_checkins.insertOne({
-          _id: `${type}__${streakId}__${userId}__${dayKey}`,
-          streakType: type,
-          streakId,
-          userId,
-          dayKey,
-          createdAt: nowIso,
-        });
-      } catch (err) {
-        if (isDuplicateKeyError(err)) {
-          res.json({
-            alreadyCheckedIn: true,
-            streakAdvanced: false,
-            newDays: row.currentDays,
-            coinsAwarded: 0,
-            milestoneUnlocked: null,
-          });
-          return;
-        }
-        throw err;
-      }
-
-      await pairCol.updateOne(
-        { _id: streakId },
-        {
-          $set: {
-            currentDays: evalRes.newCurrentDays,
-            longestDays: evalRes.newLongestDays,
-            lastCompletedDay: evalRes.newLastCompletedDayKey,
-          },
-        }
-      );
-
-      if (evalRes.streakAdvanced) {
-        for (const uid of [row.userAId, row.userBId]) {
-          const u = await db.users.findOne({ _id: uid });
-          if (u) {
-            const nextCur = u.currentStreakDays + 1;
-            await db.users.updateOne(
-              { _id: uid },
-              {
-                $inc: { currentStreakDays: 1, totalStreakDays: 1 },
-                $max: { longestStreakDays: nextCur },
-              }
-            );
-          }
-        }
-      }
-
-      if (evalRes.coinsAwarded > 0) {
-        await db.wallets.updateOne(
-          { _id: userId },
-          {
-            $inc: { balance: evalRes.coinsAwarded, totalEarned: evalRes.coinsAwarded },
-            $set: { updatedAt: nowIso },
-          }
-        );
-
-        await db.wallet_transactions.insertOne({
-          _id: `wtx_${crypto.randomUUID().slice(0, 10)}`,
-          userId,
-          type: 'DAILY_CHECKIN',
-          amount: 20,
-          title: 'Daily check-in reward',
-          subtitle: 'Today',
-          createdAt: nowIso,
-        });
-
-        if (evalRes.milestoneUnlocked) {
-          await db.wallet_transactions.insertOne({
-            _id: `wtx_${crypto.randomUUID().slice(0, 10)}`,
-            userId,
-            type: 'MILESTONE_REWARD',
-            amount: 250,
-            title: `${evalRes.milestoneUnlocked}-day milestone`,
-            subtitle: 'Today',
-            createdAt: nowIso,
-          });
-        }
-      }
-
-      const outcome = {
-        alreadyCheckedIn: false,
-        streakAdvanced: evalRes.streakAdvanced,
-        newDays: evalRes.newCurrentDays,
-        nextMilestone: getNextMilestone(evalRes.newCurrentDays).target,
-        coinsAwarded: evalRes.coinsAwarded,
-        milestoneUnlocked: evalRes.milestoneUnlocked,
-      };
-      realtimeHub.broadcast({ type: 'STREAK_UPDATED', payload: { type, streakId, ...outcome } });
-      res.json(outcome);
-      return;
-    }
-
-    // GROUP check-in
-    const group = await db.group_streaks.findOne({ _id: streakId });
-    if (!group) {
-      res.status(404).json({ error: 'Streak not found.' });
-      return;
-    }
-
-    const isMember = await db.group_members.findOne({ _id: `${streakId}__${userId}` });
-    if (!isMember) {
-      res.status(403).json({ error: 'You are not a member of this group.' });
-      return;
-    }
-
-    const [alreadyDoc, checkedCount] = await Promise.all([
-      db.streak_checkins.findOne({ _id: `GROUP__${streakId}__${userId}__${dayKey}` }),
-      db.streak_checkins.countDocuments({ streakType: 'GROUP', streakId, dayKey }),
-    ]);
-
-    const evalGroup = evaluateGroupCheckIn({
-      currentDays: group.currentDays,
-      lastCompletedDayKey: group.lastCompletedDay,
-      todayDayKey: dayKey,
-      checkedMembersTodayCount: checkedCount,
-      minMembersPerDay: group.minMembersPerDay,
-      actorAlreadyCheckedToday: Boolean(alreadyDoc),
-    });
-
-    if (evalGroup.alreadyCheckedIn) {
-      res.json({
-        alreadyCheckedIn: true,
-        streakAdvanced: false,
-        newDays: group.currentDays,
-        coinsAwarded: 0,
-        milestoneUnlocked: null,
-      });
-      return;
-    }
-
     try {
-      await db.streak_checkins.insertOne({
-        _id: `GROUP__${streakId}__${userId}__${dayKey}`,
-        streakType: 'GROUP',
-        streakId,
-        userId,
-        dayKey,
-        createdAt: nowIso,
+      const outcome = await performStreakCheckIn({
+        userId: req.auth!.userId,
+        type,
+        streakId: String(req.params.id),
+        timezone: req.auth!.timezone,
       });
-    } catch (err) {
-      if (isDuplicateKeyError(err)) {
-        res.json({
-          alreadyCheckedIn: true,
-          streakAdvanced: false,
-          newDays: group.currentDays,
-          coinsAwarded: 0,
-          milestoneUnlocked: null,
-        });
+      res.json(outcome);
+    } catch (err: unknown) {
+      const status = typeof (err as { status?: number })?.status === 'number' ? (err as { status: number }).status : 500;
+      if (status < 500) {
+        res.status(status).json({ error: (err as Error).message });
         return;
       }
       throw err;
     }
-
-    await db.group_streaks.updateOne(
-      { _id: streakId },
-      {
-        $set: {
-          currentDays: evalGroup.newCurrentDays,
-          lastCompletedDay: evalGroup.newLastCompletedDayKey,
-        },
-        $max: { longestDays: evalGroup.newCurrentDays },
-      }
-    );
-
-    await db.wallets.updateOne(
-      { _id: userId },
-      { $inc: { balance: 20, totalEarned: 20 }, $set: { updatedAt: nowIso } }
-    );
-    await db.wallet_transactions.insertOne({
-      _id: `wtx_${crypto.randomUUID().slice(0, 10)}`,
-      userId,
-      type: 'DAILY_CHECKIN',
-      amount: 20,
-      title: `Group check-in · ${group.name}`,
-      subtitle: 'Today',
-      createdAt: nowIso,
-    });
-
-    const outcome = {
-      alreadyCheckedIn: false,
-      streakAdvanced: evalGroup.streakAdvanced,
-      newDays: evalGroup.newCurrentDays,
-      coinsAwarded: 20,
-      milestoneUnlocked: null,
-    };
-    realtimeHub.broadcast({ type: 'STREAK_UPDATED', payload: { type, streakId, ...outcome } });
-    res.json(outcome);
   })
 );
 
@@ -543,6 +323,12 @@ router.post(
     }
 
     const db = await getCollections();
+    const recipient = await db.users.findOne({ _id: parsed.data.recipientId, status: 'ACTIVE' });
+    if (!recipient) {
+      res.status(404).json({ error: 'Recipient user not found.' });
+      return;
+    }
+
     const invId = `inv_${crypto.randomUUID().slice(0, 10)}`;
     const nowIso = new Date().toISOString();
 
@@ -556,8 +342,7 @@ router.post(
         status: 'PENDING',
         createdAt: nowIso,
       }),
-      db.notifications.insertOne({
-        _id: `n_${crypto.randomUUID().slice(0, 10)}`,
+      dispatchNotification({
         userId: parsed.data.recipientId,
         category: 'STREAK',
         type: 'STREAK_INVITE',
@@ -566,13 +351,11 @@ router.post(
         body: 'Accept the invitation to begin together.',
         invitationId: invId,
         invitationType: parsed.data.invitationType,
-        targetRoute: null,
-        isRead: false,
+        targetRoute: '/connections',
         createdAt: nowIso,
       }),
     ]);
 
-    realtimeHub.broadcast({ type: 'NOTIFICATION_NEW', payload: { userId: parsed.data.recipientId } });
     res.status(201).json({ invitationId: invId });
   })
 );
@@ -582,84 +365,24 @@ router.post(
   requireAuth,
   asyncHandler(async (req, res) => {
     const invId = String(req.params.id);
-    const action = req.body?.action === 'ACCEPT' ? 'ACCEPTED' : 'DECLINED';
+    const action = req.body?.action === 'ACCEPT' ? 'ACCEPT' : 'DECLINE';
     const viewerId = req.auth!.userId;
 
-    const db = await getCollections();
-    const inv = await db.streak_invitations.findOne({
-      _id: invId,
-      recipientId: viewerId,
-      status: 'PENDING',
-    });
-    if (!inv) {
-      res.status(404).json({ error: 'Invitation not found or already handled.' });
-      return;
-    }
-
-    await db.streak_invitations.updateOne({ _id: invId }, { $set: { status: action } });
-
-    const nowIso = new Date().toISOString();
-    if (action === 'ACCEPTED') {
-      if (inv.invitationType === 'FRIEND') {
-        const existingPair = await db.friend_streaks.findOne({
-          $or: [
-            { userAId: inv.senderId, userBId: inv.recipientId },
-            { userAId: inv.recipientId, userBId: inv.senderId },
-          ],
-        });
-        if (!existingPair) {
-          await db.friend_streaks.insertOne({
-            _id: `fs_${crypto.randomUUID().slice(0, 8)}`,
-            userAId: inv.senderId,
-            userBId: inv.recipientId,
-            currentDays: 1,
-            longestDays: 1,
-            lastCompletedDay: null,
-            status: 'ACTIVE',
-            createdAt: nowIso,
-          });
-        }
-      } else if (inv.invitationType === 'COUPLE') {
-        const existingPair = await db.couple_streaks.findOne({
-          $or: [
-            { userAId: inv.senderId, userBId: inv.recipientId },
-            { userAId: inv.recipientId, userBId: inv.senderId },
-          ],
-        });
-        if (!existingPair) {
-          await db.couple_streaks.insertOne({
-            _id: `cs_${crypto.randomUUID().slice(0, 8)}`,
-            userAId: inv.senderId,
-            userBId: inv.recipientId,
-            currentDays: 1,
-            longestDays: 1,
-            lastCompletedDay: null,
-            status: 'ACTIVE',
-            createdAt: nowIso,
-          });
-        }
-      } else if (inv.invitationType === 'GROUP' && inv.groupId) {
-        await db.group_members.updateOne(
-          { _id: `${inv.groupId}__${viewerId}` },
-          {
-            $setOnInsert: {
-              _id: `${inv.groupId}__${viewerId}`,
-              groupId: inv.groupId,
-              userId: viewerId,
-              role: 'MEMBER',
-              joinedAt: nowIso,
-            },
-          },
-          { upsert: true }
-        );
+    try {
+      const result = await respondToStreakInvitation({
+        invitationId: invId,
+        recipientUserId: viewerId,
+        action,
+      });
+      res.json({ status: result.status });
+    } catch (err: unknown) {
+      const status = typeof (err as { status?: number })?.status === 'number' ? (err as { status: number }).status : 500;
+      if (status < 500) {
+        res.status(status).json({ error: (err as Error).message });
+        return;
       }
+      throw err;
     }
-
-    await db.notifications.updateMany(
-      { invitationId: invId, userId: viewerId },
-      { $set: { isRead: true } }
-    );
-    res.json({ status: action });
   })
 );
 
@@ -753,19 +476,15 @@ router.post(
 
     if (pendingMembers.length > 0) {
       const nowIso = new Date().toISOString();
-      await db.notifications.insertMany(
+      await dispatchNotificationsBatch(
         pendingMembers.map((m) => ({
-          _id: `n_${crypto.randomUUID().slice(0, 10)}`,
           userId: m.userId,
           category: 'STREAK',
           type: 'GROUP_REMINDER',
           actorId: req.auth!.userId,
           title: `Reminder from ${group.name}`,
           body: `${req.auth!.displayName} nudged you to check in today!`,
-          invitationId: null,
-          invitationType: null,
           targetRoute: `/streak/group/${groupId}`,
-          isRead: false,
           createdAt: nowIso,
         }))
       );

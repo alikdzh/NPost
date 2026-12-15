@@ -6,6 +6,7 @@ import { getPublicUserSummary } from '../db/queries';
 import { calculatePremiumExpiry, evaluateGiftTransfer, PREMIUM_PLANS } from '../core/economyRules';
 import { asyncHandler, rateLimit, requireActiveAccount, requireAuth } from '../middleware/auth';
 import { realtimeHub } from '../ws';
+import { dispatchNotification } from '../core/notifications';
 import type { NotificationDTO } from '../../shared/types';
 
 const router = Router();
@@ -200,18 +201,14 @@ router.post(
         subtitle: 'Today',
         createdAt: nowIso,
       }),
-      db.notifications.insertOne({
-        _id: `n_${crypto.randomUUID().slice(0, 10)}`,
+      dispatchNotification({
         userId: recipientId,
         category: 'GIFTS',
         type: 'GIFT_RECEIVED',
         actorId: senderId,
         title: `You received a ${gift.name} gift`,
         body: message || `${req.auth!.displayName.split(' ')[0]} sent you a ${gift.name} gift.`,
-        invitationId: null,
-        invitationType: null,
         targetRoute: '/wallet',
-        isRead: false,
         createdAt: nowIso,
       }),
     ]);

@@ -15,6 +15,7 @@ import {
   requirePermission,
 } from '../middleware/auth';
 import { ALL_PERMISSIONS, PermissionKey, RoleName } from '../../shared/types';
+import { dispatchNotification, dispatchNotificationsBatch } from '../core/notifications';
 import { realtimeHub } from '../ws';
 
 const router = Router();
@@ -748,8 +749,7 @@ router.post(
         subtitle: parsed.data.reason,
         createdAt: nowIso,
       }),
-      db.notifications.insertOne({
-        _id: `n_${crypto.randomUUID().slice(0, 10)}`,
+      dispatchNotification({
         userId: targetUser._id,
         category: 'SYSTEM',
         type: 'COIN_TOPUP',
@@ -759,15 +759,10 @@ router.post(
             ? `You received +${parsed.data.delta.toLocaleString()} NPost Coins`
             : `Wallet adjusted (${parsed.data.delta.toLocaleString()} Coins)`,
         body: parsed.data.reason,
-        invitationId: null,
-        invitationType: null,
         targetRoute: '/wallet',
-        isRead: false,
         createdAt: nowIso,
       }),
     ]);
-
-    realtimeHub.broadcast({ type: 'NOTIFICATION_NEW', payload: { userId: targetUser._id } });
 
     await recordAudit({
       actorId: req.auth!.userId,
@@ -921,19 +916,15 @@ router.post(
     });
 
     if (targetUserIds.length > 0) {
-      await db.notifications.insertMany(
+      await dispatchNotificationsBatch(
         targetUserIds.map((uid) => ({
-          _id: `n_${crypto.randomUUID().slice(0, 10)}`,
           userId: uid,
-          category: 'SYSTEM' as const,
+          category: 'SYSTEM',
           type: 'ANNOUNCEMENT',
           actorId: req.auth!.userId,
           title: parsed.data.title,
           body: parsed.data.body,
-          invitationId: null,
-          invitationType: null,
-          targetRoute: null,
-          isRead: false,
+          targetRoute: '/notifications',
           createdAt: nowIso,
         }))
       );

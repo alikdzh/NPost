@@ -444,4 +444,19 @@ router.get(
   })
 );
 
+router.post(
+  '/presence',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const active = req.body?.active !== false;
+    const db = await getCollections();
+    const activeUntil = active ? new Date(Date.now() + 75_000).toISOString() : null;
+    await db.users.updateOne(
+      { _id: req.auth!.userId },
+      { $set: { miniAppActiveUntil: activeUntil } }
+    );
+    res.json({ ok: true, active, activeUntil });
+  })
+);
+
 export default router;

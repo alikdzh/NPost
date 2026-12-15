@@ -24,6 +24,13 @@ import {
   parseAndValidateMediaBuffer,
   resolveTelegramLoginAvatarUpdate,
 } from './mediaValidation';
+import {
+  buildTelegramNotificationPayload,
+  isBotNotificationAllowed,
+  isUserOpeningMiniApp,
+  sendTelegramBotMessage,
+} from './notifications';
+import { BOT_COMMAND_DEFINITIONS, parseTelegramCommand } from './telegramBot';
 
 function buildSignedInitData(
   userObj: Record<string, unknown>,
@@ -316,4 +323,108 @@ test('Profile media validation checks magic bytes, rejects SVG/XSS URLs, and pre
   const spoofedVideo = parseAndValidateMediaBuffer(mp4Buf, 'image/png', 'cover');
   assert.equal(spoofedVideo.ok, false);
 });
+
+test('Mini App presence & Telegram bot notification delivery rules handle online/offline and preferences', async () => {
+  const now = 1_760_000_000_000;
+  assert.equal(isUserOpeningMiniApp({ miniAppActiveUntil: null }, false, now), false);
+  assert.equal(isUserOpeningMiniApp({ miniAppActiveUntil: null }, true, now), true);
+  assert.equal(
+    isUserOpeningMiniApp({ miniAppActiveUntil: new Date(now + 30_000).toISOString() }, false, now),
+    true
+  );
+  assert.equal(
+    isUserOpeningMiniApp({ miniAppActiveUntil: new Date(now - 5_000).toISOString() }, false, now),
+    false
+  );
+
+  // Bot DM opt-out and category preferences
+  assert.equal(isBotNotificationAllowed(null, 'SOCIAL'), true);
+  assert.equal(isBotNotificationAllowed({ notificationsTelegramBot: false }, 'SYSTEM'), false);
+  assert.equal(
+    isBotNotificationAllowed({ notificationsTelegramBot: true, notificationsSocial: false }, 'SOCIAL'),
+    false
+  );
+  assert.equal(
+    isBotNotificationAllowed({ notificationsTelegramBot: true, notificationsStreaks: false }, 'STREAK'),
+    false
+  );
+  assert.equal(
+    isBotNotificationAllowed({ notificationsTelegramBot: true, notificationsGifts: true }, 'GIFTS'),
+    true
+  );
+
+  // HTML escaping + streak invitation inline Accept/Decline buttons + HTTPS web_app guard
+  const prevAppUrl = process.env.APP_URL;
+  process.env.APP_URL = 'http://localhost:3000';
+  const localPayload = buildTelegramNotificationPayload(
+    {
+      category: 'STREAK',
+      type: 'STREAK_INVITE',
+      title: 'Alya <script> invited you',
+      body: '1 & 2 > 0',
+      invitationId: 'inv_123',
+      invitationType: 'COUPLE',
+      targetRoute: '/connections',
+    },
+    '99887766'
+  );
+  assert.equal(String(localPayload.text).includes('<script>'), false);
+  assert.ok(String(localPayload.text).includes('Alya &lt;script&gt; invited you'));
+  const localMarkup = localPayload.reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data?: string }>> };
+  assert.equal(localMarkup.inline_keyboard.length, 1);
+  assert.equal(localMarkup.inline_keyboard[0][0].callback_data, 'invite:accept:inv_123');
+  assert.equal(localMarkup.inline_keyboard[0][1].callback_data, 'invite:decline:inv_123');
+
+  process.env.APP_URL = 'https://npost.app';
+  const prodPayload = buildTelegramNotificationPayload(
+    {
+      category: 'GIFTS',
+      type: 'GIFT_RECEIVED',
+      title: 'You received a Flame gift',
+      body: 'Keep going!',
+      invitationId: null,
+      invitationType: null,
+      targetRoute: '/wallet',
+    },
+    '99887766'
+  );
+  const prodMarkup = prodPayload.reply_markup as { inline_keyboard: Array<Array<{ web_app?: { url: string } }>> };
+  assert.equal(prodMarkup.inline_keyboard[0][0].web_app?.url, 'https://npost.app/wallet');
+  process.env.APP_URL = prevAppUrl;
+
+  // sendTelegramBotMessage delegates cleanly to Telegram Bot API
+  let calledUrl = '';
+  let calledBody = '';
+  const sent = await sendTelegramBotMessage(
+    '99887766',
+    { text: 'Hello' },
+    {
+      botToken: '123:test-token',
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        calledUrl = String(url);
+        calledBody = String(init?.body ?? '');
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch,
+    }
+  );
+  assert.equal(sent, true);
+  assert.equal(calledUrl, 'https://api.telegram.org/bot123:test-token/sendMessage');
+  assert.equal(JSON.parse(calledBody).chat_id, '99887766');
+});
+
+test('Telegram bot command parser supports @botname mentions, arguments, and defines core commands', () => {
+  assert.deepEqual(parseTelegramCommand('/start'), { command: '/start', args: '' });
+  assert.deepEqual(parseTelegramCommand('/find@NPostOfficialBot 778899'), {
+    command: '/find',
+    args: '778899',
+  });
+  assert.deepEqual(parseTelegramCommand('  /CHECKIN  '), { command: '/checkin', args: '' });
+  assert.deepEqual(parseTelegramCommand('hello bot'), { command: '', args: '' });
+
+  const commandNames = BOT_COMMAND_DEFINITIONS.map((c) => c.command);
+  for (const required of ['start', 'streak', 'checkin', 'wallet', 'notifications', 'find', 'mute', 'unmute', 'help']) {
+    assert.ok(commandNames.includes(required as typeof commandNames[number]));
+  }
+});
+
 

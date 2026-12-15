@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { apiFetch, getAuthToken } from './lib/api';
 import { useNPostStore } from './stores/useNPostStore';
 import { ConfirmationSheets } from './components/modals/ConfirmationSheets';
 import { HomeScreen } from './screens/HomeScreen';
@@ -36,6 +37,7 @@ import {
 export default function App() {
   const {
     bootAuth,
+    currentUser,
     isBooting,
     authError,
     previewDisabled,
@@ -59,11 +61,14 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (isBooting) return;
+    if (isBooting || !currentUser?.id) return;
     let ws: WebSocket | null = null;
     try {
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+      ws.onopen = () => {
+        ws?.send(JSON.stringify({ type: 'PRESENCE_HELLO', userId: currentUser.id }));
+      };
       ws.onmessage = (evt) => {
         try {
           const msg = JSON.parse(evt.data) as { type: string };
@@ -80,8 +85,70 @@ export default function App() {
     } catch {
       // Ignore WebSocket initialization errors
     }
-    return () => ws?.close();
-  }, [isBooting, setUnreadNotifications]);
+    return () => {
+      try {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'PRESENCE_BYE' }));
+        }
+      } catch {
+        // Ignore close errors
+      }
+      ws?.close();
+    };
+  }, [isBooting, currentUser?.id, setUnreadNotifications]);
+
+  useEffect(() => {
+    if (isBooting || !currentUser?.id) return;
+
+    const pingOnline = () => {
+      apiFetch('/api/v1/auth/presence', {
+        method: 'POST',
+        body: JSON.stringify({ active: true }),
+      }).catch(() => undefined);
+    };
+
+    const pingOffline = () => {
+      const token = getAuthToken();
+      if (!token) return;
+      fetch('/api/v1/auth/presence', {
+        method: 'POST',
+        keepalive: true,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ active: false }),
+      }).catch(() => undefined);
+    };
+
+    if (document.visibilityState === 'visible') {
+      pingOnline();
+    }
+
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        pingOnline();
+      }
+    }, 45_000);
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        pingOnline();
+      } else {
+        pingOffline();
+      }
+    };
+
+    window.addEventListener('pagehide', pingOffline);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('pagehide', pingOffline);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      pingOffline();
+    };
+  }, [isBooting, currentUser?.id]);
 
   if (isBooting) {
     return (

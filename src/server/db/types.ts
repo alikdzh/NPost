@@ -25,6 +25,7 @@ export interface UserDoc {
   currentStreakDays: number;
   totalStreakDays: number;
   longestStreakDays: number;
+  miniAppActiveUntil?: string | null;
   createdAt: string;
 }
 

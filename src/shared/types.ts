@@ -48,6 +48,10 @@ export interface PublicUserSummary {
   categoryLabel?: string;
 }
 
+export interface UserSearchResultDTO extends PublicUserSummary {
+  telegramId: string;
+}
+
 export interface UserProfileDTO extends PublicUserSummary {
   telegramId: string;
   telegramConnected: boolean;
