@@ -3,8 +3,12 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { getCollections } from '../db/database';
 import { getPublicUserSummary } from '../db/queries';
-import { getLocalDayKey, getNextMilestone } from '../core/streakRules';
-import { performStreakCheckIn, respondToStreakInvitation } from '../core/streakService';
+import { computeDayGap, getLocalDayKey, getNextMilestone } from '../core/streakRules';
+import {
+  applyManualStreakFreeze,
+  performStreakCheckIn,
+  respondToStreakInvitation,
+} from '../core/streakService';
 import { dispatchNotification, dispatchNotificationsBatch } from '../core/notifications';
 import { asyncHandler, rateLimit, requireActiveAccount, requireAuth } from '../middleware/auth';
 import type {
@@ -42,6 +46,11 @@ async function buildFriendStreakDTO(
 
   const milestone = getNextMilestone(row.currentDays);
   const history = Array.from({ length: 14 }, (_, idx) => idx < Math.min(14, row.currentDays));
+  const gap = row.lastCompletedDay ? computeDayGap(row.lastCompletedDay, dayKey) : 0;
+  const freezeProtectedToday =
+    Boolean(row.frozenUntilDay && computeDayGap(row.frozenUntilDay, dayKey) <= 0) ||
+    row.status === 'FROZEN';
+  const missedDaysPending = row.currentDays > 0 && gap > 1 && !freezeProtectedToday ? gap - 1 : 0;
 
   return {
     id: row._id,
@@ -56,8 +65,12 @@ async function buildFriendStreakDTO(
     daysToMilestone: milestone.remaining,
     recentActivity: partnerChecked
       ? `${partner.displayName.split(' ')[0]} checked in · Today`
-      : 'Waiting for daily check-in',
+      : freezeProtectedToday
+        ? 'Protected by Streak Freeze today'
+        : 'Waiting for daily check-in',
     monthHistory: history,
+    freezeProtectedToday,
+    missedDaysPending,
     status: row.status,
   };
 }
@@ -100,6 +113,12 @@ async function buildCoupleStreakDTO(
   });
 
   const next = getNextMilestone(row.currentDays);
+  const gap = row.lastCompletedDay ? computeDayGap(row.lastCompletedDay, dayKey) : 0;
+  const freezeProtectedToday = Boolean(
+    row.frozenUntilDay && computeDayGap(row.frozenUntilDay, dayKey) <= 0
+  );
+  const missedDaysPending = row.currentDays > 0 && gap > 1 && !freezeProtectedToday ? gap - 1 : 0;
+
   return {
     id: row._id,
     kind: 'COUPLE',
@@ -113,7 +132,11 @@ async function buildCoupleStreakDTO(
     milestones,
     recentActivity: partnerChecked
       ? `${partner.displayName.split(' ')[0]} checked in · Today, 8:12 AM`
-      : 'Waiting for today’s shared check-in',
+      : freezeProtectedToday
+        ? 'Protected by Streak Freeze today'
+        : 'Waiting for today’s shared check-in',
+    freezeProtectedToday,
+    missedDaysPending,
     status: row.status,
   };
 }
@@ -151,6 +174,11 @@ async function buildGroupStreakDTO(
 
   const checkedInTodayCount = members.filter((m) => m.checkedInToday).length;
   const myCheckedInToday = members.some((m) => m.user.id === viewerId && m.checkedInToday);
+  const gap = g.lastCompletedDay ? computeDayGap(g.lastCompletedDay, dayKey) : 0;
+  const freezeProtectedToday = Boolean(
+    g.frozenUntilDay && computeDayGap(g.frozenUntilDay, dayKey) <= 0
+  );
+  const missedDaysPending = g.currentDays > 0 && gap > 1 && !freezeProtectedToday ? gap - 1 : 0;
 
   return {
     id: g._id,
@@ -166,6 +194,8 @@ async function buildGroupStreakDTO(
     telegramGroupLinked: Boolean(g.telegramChatId),
     telegramChatTitle: g.telegramChatTitle,
     members,
+    freezeProtectedToday,
+    missedDaysPending,
     status: g.status,
   };
 }
@@ -292,6 +322,40 @@ router.post(
       res.json(outcome);
     } catch (err: unknown) {
       const status = typeof (err as { status?: number })?.status === 'number' ? (err as { status: number }).status : 500;
+      if (status < 500) {
+        res.status(status).json({ error: (err as Error).message });
+        return;
+      }
+      throw err;
+    }
+  })
+);
+
+router.post(
+  '/streaks/:type/:id/freeze',
+  requireAuth,
+  requireActiveAccount,
+  rateLimit(20, 60_000),
+  asyncHandler(async (req, res) => {
+    const type = String(req.params.type).toUpperCase();
+    if (type !== 'FRIEND' && type !== 'COUPLE' && type !== 'GROUP') {
+      res.status(400).json({ error: 'Invalid streak type.' });
+      return;
+    }
+
+    try {
+      const outcome = await applyManualStreakFreeze({
+        userId: req.auth!.userId,
+        type,
+        streakId: String(req.params.id),
+        timezone: req.auth!.timezone,
+      });
+      res.json(outcome);
+    } catch (err: unknown) {
+      const status =
+        typeof (err as { status?: number })?.status === 'number'
+          ? (err as { status: number }).status
+          : 500;
       if (status < 500) {
         res.status(status).json({ error: (err as Error).message });
         return;

@@ -2,10 +2,12 @@ import crypto from 'node:crypto';
 import { getCollections, isDuplicateKeyError } from '../db/database';
 import {
   evaluateGroupCheckIn,
+  evaluateManualStreakFreeze,
   evaluatePairCheckIn,
   getLocalDayKey,
   getNextMilestone,
 } from './streakRules';
+import { getPlatformConfig } from './platformConfig';
 import { realtimeHub } from '../ws';
 
 export interface CheckInOutcome {
@@ -15,6 +17,8 @@ export interface CheckInOutcome {
   nextMilestone?: number;
   coinsAwarded: number;
   milestoneUnlocked: number | null;
+  freezesUsed?: number;
+  protectedByFreeze?: boolean;
 }
 
 export async function performStreakCheckIn(params: {
@@ -26,7 +30,7 @@ export async function performStreakCheckIn(params: {
   const { userId, type, streakId, timezone } = params;
   const dayKey = getLocalDayKey(new Date(), timezone || 'UTC');
   const nowIso = new Date().toISOString();
-  const db = await getCollections();
+  const [db, config] = await Promise.all([getCollections(), getPlatformConfig()]);
 
   if (type === 'FRIEND' || type === 'COUPLE') {
     const pairCol = type === 'FRIEND' ? db.friend_streaks : db.couple_streaks;
@@ -36,19 +40,30 @@ export async function performStreakCheckIn(params: {
     }
 
     const actorIsA = row.userAId === userId;
-    const [checkedA, checkedB] = await Promise.all([
+    const partnerId = actorIsA ? row.userBId : row.userAId;
+    const [checkedA, checkedB, actorUser, partnerUser] = await Promise.all([
       db.streak_checkins.findOne({ _id: `${type}__${streakId}__${row.userAId}__${dayKey}` }),
       db.streak_checkins.findOne({ _id: `${type}__${streakId}__${row.userBId}__${dayKey}` }),
+      db.users.findOne({ _id: userId }),
+      db.users.findOne({ _id: partnerId }),
     ]);
+
+    const actorFreezes = actorUser?.streakFreezeCount ?? 0;
+    const partnerFreezes = partnerUser?.streakFreezeCount ?? 0;
 
     const evalRes = evaluatePairCheckIn({
       currentDays: row.currentDays,
       longestDays: row.longestDays,
       lastCompletedDayKey: row.lastCompletedDay,
+      frozenUntilDay: row.frozenUntilDay ?? null,
       todayDayKey: dayKey,
       userACheckedToday: Boolean(checkedA),
       userBCheckedToday: Boolean(checkedB),
       actorIsA,
+      availableFreezes: actorFreezes + partnerFreezes,
+      autoProtect: config.streak_freeze_auto_protect,
+      dailyCheckinCoins: config.daily_checkin_reward_coins,
+      milestoneBonusCoins: config.milestone_bonus_coins,
     });
 
     if (evalRes.alreadyCheckedIn) {
@@ -83,6 +98,33 @@ export async function performStreakCheckIn(params: {
       throw err;
     }
 
+    if (evalRes.freezesUsed > 0) {
+      let remainingToDeduct = evalRes.freezesUsed;
+      const fromActor = Math.min(actorFreezes, remainingToDeduct);
+      if (fromActor > 0) {
+        await db.users.updateOne(
+          { _id: userId, streakFreezeCount: { $gte: fromActor } },
+          {
+            $inc: { streakFreezeCount: -fromActor },
+            $set: { streakFreezeLastUsedDay: dayKey },
+          }
+        );
+        remainingToDeduct -= fromActor;
+      }
+      if (remainingToDeduct > 0 && partnerUser) {
+        const fromPartner = Math.min(partnerFreezes, remainingToDeduct);
+        if (fromPartner > 0) {
+          await db.users.updateOne(
+            { _id: partnerId, streakFreezeCount: { $gte: fromPartner } },
+            {
+              $inc: { streakFreezeCount: -fromPartner },
+              $set: { streakFreezeLastUsedDay: dayKey },
+            }
+          );
+        }
+      }
+    }
+
     await pairCol.updateOne(
       { _id: streakId },
       {
@@ -90,6 +132,7 @@ export async function performStreakCheckIn(params: {
           currentDays: evalRes.newCurrentDays,
           longestDays: evalRes.newLongestDays,
           lastCompletedDay: evalRes.newLastCompletedDayKey,
+          frozenUntilDay: null,
         },
       }
     );
@@ -119,22 +162,25 @@ export async function performStreakCheckIn(params: {
         }
       );
 
-      await db.wallet_transactions.insertOne({
-        _id: `wtx_${crypto.randomUUID().slice(0, 10)}`,
-        userId,
-        type: 'DAILY_CHECKIN',
-        amount: 20,
-        title: 'Daily check-in reward',
-        subtitle: 'Today',
-        createdAt: nowIso,
-      });
+      const baseDaily = config.daily_checkin_reward_coins;
+      if (baseDaily > 0) {
+        await db.wallet_transactions.insertOne({
+          _id: `wtx_${crypto.randomUUID().slice(0, 10)}`,
+          userId,
+          type: 'DAILY_CHECKIN',
+          amount: baseDaily,
+          title: 'Daily check-in reward',
+          subtitle: 'Today',
+          createdAt: nowIso,
+        });
+      }
 
-      if (evalRes.milestoneUnlocked) {
+      if (evalRes.milestoneUnlocked && config.milestone_bonus_coins > 0) {
         await db.wallet_transactions.insertOne({
           _id: `wtx_${crypto.randomUUID().slice(0, 10)}`,
           userId,
           type: 'MILESTONE_REWARD',
-          amount: 250,
+          amount: config.milestone_bonus_coins,
           title: `${evalRes.milestoneUnlocked}-day milestone`,
           subtitle: 'Today',
           createdAt: nowIso,
@@ -149,6 +195,8 @@ export async function performStreakCheckIn(params: {
       nextMilestone: getNextMilestone(evalRes.newCurrentDays).target,
       coinsAwarded: evalRes.coinsAwarded,
       milestoneUnlocked: evalRes.milestoneUnlocked,
+      freezesUsed: evalRes.freezesUsed,
+      protectedByFreeze: evalRes.protectedByFreeze,
     };
     realtimeHub.broadcast({ type: 'STREAK_UPDATED', payload: { type, streakId, ...outcome } });
     return outcome;
@@ -165,18 +213,23 @@ export async function performStreakCheckIn(params: {
     throw Object.assign(new Error('You are not a member of this group.'), { status: 403 });
   }
 
-  const [alreadyDoc, checkedCount] = await Promise.all([
+  const [alreadyDoc, checkedCount, actorUser] = await Promise.all([
     db.streak_checkins.findOne({ _id: `GROUP__${streakId}__${userId}__${dayKey}` }),
     db.streak_checkins.countDocuments({ streakType: 'GROUP', streakId, dayKey }),
+    db.users.findOne({ _id: userId }),
   ]);
 
   const evalGroup = evaluateGroupCheckIn({
     currentDays: group.currentDays,
     lastCompletedDayKey: group.lastCompletedDay,
+    frozenUntilDay: group.frozenUntilDay ?? null,
     todayDayKey: dayKey,
     checkedMembersTodayCount: checkedCount,
     minMembersPerDay: group.minMembersPerDay,
     actorAlreadyCheckedToday: Boolean(alreadyDoc),
+    availableFreezes: actorUser?.streakFreezeCount ?? 0,
+    autoProtect: config.streak_freeze_auto_protect,
+    dailyCheckinCoins: config.daily_checkin_reward_coins,
   });
 
   if (evalGroup.alreadyCheckedIn) {
@@ -211,40 +264,171 @@ export async function performStreakCheckIn(params: {
     throw err;
   }
 
+  if (evalGroup.freezesUsed > 0) {
+    await db.users.updateOne(
+      { _id: userId, streakFreezeCount: { $gte: evalGroup.freezesUsed } },
+      {
+        $inc: { streakFreezeCount: -evalGroup.freezesUsed },
+        $set: { streakFreezeLastUsedDay: dayKey },
+      }
+    );
+  }
+
   await db.group_streaks.updateOne(
     { _id: streakId },
     {
       $set: {
         currentDays: evalGroup.newCurrentDays,
         lastCompletedDay: evalGroup.newLastCompletedDayKey,
+        frozenUntilDay: null,
       },
       $max: { longestDays: evalGroup.newCurrentDays },
     }
   );
 
-  await db.wallets.updateOne(
-    { _id: userId },
-    { $inc: { balance: 20, totalEarned: 20 }, $set: { updatedAt: nowIso } }
-  );
-  await db.wallet_transactions.insertOne({
-    _id: `wtx_${crypto.randomUUID().slice(0, 10)}`,
-    userId,
-    type: 'DAILY_CHECKIN',
-    amount: 20,
-    title: `Group check-in · ${group.name}`,
-    subtitle: 'Today',
-    createdAt: nowIso,
-  });
+  if (evalGroup.coinsAwarded > 0) {
+    await db.wallets.updateOne(
+      { _id: userId },
+      {
+        $inc: { balance: evalGroup.coinsAwarded, totalEarned: evalGroup.coinsAwarded },
+        $set: { updatedAt: nowIso },
+      }
+    );
+    await db.wallet_transactions.insertOne({
+      _id: `wtx_${crypto.randomUUID().slice(0, 10)}`,
+      userId,
+      type: 'DAILY_CHECKIN',
+      amount: evalGroup.coinsAwarded,
+      title: `Group check-in · ${group.name}`,
+      subtitle: 'Today',
+      createdAt: nowIso,
+    });
+  }
 
   const outcome: CheckInOutcome = {
     alreadyCheckedIn: false,
     streakAdvanced: evalGroup.streakAdvanced,
     newDays: evalGroup.newCurrentDays,
-    coinsAwarded: 20,
+    coinsAwarded: evalGroup.coinsAwarded,
     milestoneUnlocked: null,
+    freezesUsed: evalGroup.freezesUsed,
+    protectedByFreeze: evalGroup.protectedByFreeze,
   };
   realtimeHub.broadcast({ type: 'STREAK_UPDATED', payload: { type, streakId, ...outcome } });
   return outcome;
+}
+
+export async function applyManualStreakFreeze(params: {
+  userId: string;
+  type: 'FRIEND' | 'COUPLE' | 'GROUP';
+  streakId: string;
+  timezone: string;
+}): Promise<{
+  ok: true;
+  freezesUsed: number;
+  remainingFreezes: number;
+  frozenUntilDay: string;
+}> {
+  const { userId, type, streakId, timezone } = params;
+  const dayKey = getLocalDayKey(new Date(), timezone || 'UTC');
+  const [db, config] = await Promise.all([getCollections(), getPlatformConfig()]);
+
+  if (!config.streak_freeze_enabled) {
+    throw Object.assign(new Error('Streak Freeze is currently disabled by administrator.'), {
+      status: 403,
+    });
+  }
+
+  const user = await db.users.findOne({ _id: userId });
+  if (!user) {
+    throw Object.assign(new Error('User not found.'), { status: 404 });
+  }
+
+  let currentDays = 0;
+  let lastCompletedDay: string | null = null;
+  let frozenUntilDay: string | null = null;
+
+  if (type === 'FRIEND' || type === 'COUPLE') {
+    const pairCol = type === 'FRIEND' ? db.friend_streaks : db.couple_streaks;
+    const row = await pairCol.findOne({ _id: streakId });
+    if (!row || (row.userAId !== userId && row.userBId !== userId)) {
+      throw Object.assign(new Error('Streak not found.'), { status: 404 });
+    }
+    currentDays = row.currentDays;
+    lastCompletedDay = row.lastCompletedDay;
+    frozenUntilDay = row.frozenUntilDay ?? null;
+  } else {
+    const group = await db.group_streaks.findOne({ _id: streakId });
+    if (!group) {
+      throw Object.assign(new Error('Streak not found.'), { status: 404 });
+    }
+    const isMember = await db.group_members.findOne({ _id: `${streakId}__${userId}` });
+    if (!isMember) {
+      throw Object.assign(new Error('You are not a member of this group.'), { status: 403 });
+    }
+    currentDays = group.currentDays;
+    lastCompletedDay = group.lastCompletedDay;
+    frozenUntilDay = group.frozenUntilDay ?? null;
+  }
+
+  const evalRes = evaluateManualStreakFreeze({
+    currentDays,
+    lastCompletedDayKey: lastCompletedDay,
+    frozenUntilDay,
+    todayDayKey: dayKey,
+    availableFreezes: user.streakFreezeCount ?? 0,
+  });
+
+  if (!evalRes.ok) {
+    throw Object.assign(new Error(evalRes.reason), { status: 400 });
+  }
+
+  const decRes = await db.users.updateOne(
+    { _id: userId, streakFreezeCount: { $gte: evalRes.freezesUsed } },
+    {
+      $inc: { streakFreezeCount: -evalRes.freezesUsed },
+      $set: { streakFreezeLastUsedDay: dayKey },
+    }
+  );
+  if (decRes.modifiedCount === 0) {
+    throw Object.assign(new Error('Insufficient Streak Freezes.'), { status: 400 });
+  }
+
+  if (type === 'FRIEND' || type === 'COUPLE') {
+    const pairCol = type === 'FRIEND' ? db.friend_streaks : db.couple_streaks;
+    await pairCol.updateOne(
+      { _id: streakId },
+      {
+        $set: {
+          frozenUntilDay: evalRes.nextFrozenUntilDay,
+          lastCompletedDay: evalRes.nextLastCompletedDayKey,
+        },
+      }
+    );
+  } else {
+    await db.group_streaks.updateOne(
+      { _id: streakId },
+      {
+        $set: {
+          frozenUntilDay: evalRes.nextFrozenUntilDay,
+          lastCompletedDay: evalRes.nextLastCompletedDayKey,
+        },
+      }
+    );
+  }
+
+  const updatedUser = await db.users.findOne({ _id: userId });
+  realtimeHub.broadcast({
+    type: 'STREAK_UPDATED',
+    payload: { type, streakId, frozenUntilDay: evalRes.nextFrozenUntilDay },
+  });
+
+  return {
+    ok: true,
+    freezesUsed: evalRes.freezesUsed,
+    remainingFreezes: updatedUser?.streakFreezeCount ?? 0,
+    frozenUntilDay: evalRes.nextFrozenUntilDay,
+  };
 }
 
 export async function performBulkDailyCheckIn(params: {

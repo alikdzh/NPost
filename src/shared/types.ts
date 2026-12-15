@@ -76,6 +76,7 @@ export interface UserProfileDTO extends PublicUserSummary {
   achievements: AchievementDTO[];
   status: 'ACTIVE' | 'SUSPENDED' | 'BANNED';
   timezone: string;
+  streakFreezeCount?: number;
   createdAt: string;
 }
 
@@ -132,6 +133,8 @@ export interface FriendStreakDTO {
   daysToMilestone: number;
   recentActivity: string;
   monthHistory: boolean[];
+  freezeProtectedToday?: boolean;
+  missedDaysPending?: number;
   status: 'ACTIVE' | 'FROZEN' | 'BROKEN';
 }
 
@@ -147,6 +150,8 @@ export interface CoupleStreakDTO {
   nextMilestone: number;
   milestones: { target: number; state: 'UNLOCKED' | 'IN_PROGRESS' | 'NEXT_UP' }[];
   recentActivity: string;
+  freezeProtectedToday?: boolean;
+  missedDaysPending?: number;
   status: 'ACTIVE' | 'PENDING' | 'BROKEN';
 }
 
@@ -171,6 +176,8 @@ export interface GroupStreakDTO {
   telegramGroupLinked: boolean;
   telegramChatTitle?: string | null;
   members: GroupMemberCheckIn[];
+  freezeProtectedToday?: boolean;
+  missedDaysPending?: number;
   status: 'ACTIVE' | 'SUSPENDED';
 }
 
@@ -194,10 +201,19 @@ export interface GiftCatalogItemDTO {
   enabled: boolean;
 }
 
+export interface StreakFreezeShopInfoDTO {
+  enabled: boolean;
+  priceCoins: number;
+  maxInventory: number;
+  ownedCount: number;
+  autoProtect: boolean;
+}
+
 export interface WalletSummaryDTO {
   balance: number;
   totalEarned: number;
   totalSpent: number;
+  streakFreezeCount?: number;
   transactions: WalletTransactionDTO[];
 }
 
@@ -209,6 +225,8 @@ export interface WalletTransactionDTO {
     | 'GIFT_SENT'
     | 'MILESTONE_REWARD'
     | 'COIN_PURCHASE'
+    | 'SHOP_PURCHASE'
+    | 'STREAK_FREEZE'
     | 'PREMIUM_SUBSCRIPTION'
     | 'REFUND'
     | 'ADMIN_ADJUSTMENT';

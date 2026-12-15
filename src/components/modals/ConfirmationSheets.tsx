@@ -210,7 +210,7 @@ export function ConfirmationSheets() {
               <>
                 <h3 className="font-display text-lg font-bold text-white">Almost there</h3>
                 <p className="text-sm text-[#A5A0B5] mt-2 leading-relaxed">
-                  This gift costs {modal.cost.toLocaleString()} coins. Your current balance is{' '}
+                  This item costs {modal.cost.toLocaleString()} coins. Your current balance is{' '}
                   {modal.shortfall.toLocaleString()} coins short.
                 </p>
                 <div className="mt-6 space-y-2">

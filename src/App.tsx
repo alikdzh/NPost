@@ -33,6 +33,7 @@ import {
   AdminRolesView,
   AdminSystemSettingsView,
 } from './screens/admin/AdminGovernanceViews';
+import { AdminDeveloperConfigView } from './screens/admin/AdminDeveloperConfigView';
 
 export default function App() {
   const {
@@ -247,6 +248,7 @@ export default function App() {
       return <AdminRolesView />;
     if (pathname === '/admin/audit-logs') return <AdminAuditLogsView />;
     if (pathname === '/admin/settings') return <AdminSystemSettingsView />;
+    if (pathname === '/admin/developer-config') return <AdminDeveloperConfigView />;
 
     return (
       <div className="min-h-screen bg-[#09080F] text-white flex flex-col items-center justify-center p-6 gap-4">

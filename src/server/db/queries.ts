@@ -147,6 +147,7 @@ export async function getFullUserProfile(
     achievements: achievementDtos,
     status: u.status,
     timezone: u.timezone,
+    streakFreezeCount: u.streakFreezeCount ?? 0,
     createdAt: u.createdAt,
   };
 }

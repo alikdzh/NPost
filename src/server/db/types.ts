@@ -25,6 +25,8 @@ export interface UserDoc {
   currentStreakDays: number;
   totalStreakDays: number;
   longestStreakDays: number;
+  streakFreezeCount?: number;
+  streakFreezeLastUsedDay?: string | null;
   miniAppActiveUntil?: string | null;
   createdAt: string;
 }
@@ -162,6 +164,7 @@ export interface FriendStreakDoc {
   currentDays: number;
   longestDays: number;
   lastCompletedDay: string | null;
+  frozenUntilDay?: string | null;
   status: 'ACTIVE' | 'FROZEN' | 'BROKEN';
   createdAt: string;
 }
@@ -173,6 +176,7 @@ export interface CoupleStreakDoc {
   currentDays: number;
   longestDays: number;
   lastCompletedDay: string | null;
+  frozenUntilDay?: string | null;
   status: 'ACTIVE' | 'PENDING' | 'BROKEN';
   createdAt: string;
 }
@@ -187,6 +191,7 @@ export interface GroupStreakDoc {
   currentDays: number;
   longestDays: number;
   lastCompletedDay: string | null;
+  frozenUntilDay?: string | null;
   telegramChatId: string | null;
   telegramChatTitle: string | null;
   status: 'ACTIVE' | 'SUSPENDED';

@@ -23,6 +23,126 @@ export function getPreviousDayKey(dayKey: string): string {
   return utc.toISOString().slice(0, 10);
 }
 
+export function computeDayGap(fromDayKey: string, toDayKey: string): number {
+  const [fy, fm, fd] = fromDayKey.split('-').map(Number);
+  const [ty, tm, td] = toDayKey.split('-').map(Number);
+  if (!fy || !fm || !fd || !ty || !tm || !td) return 0;
+  const fromUtc = Date.UTC(fy, fm - 1, fd);
+  const toUtc = Date.UTC(ty, tm - 1, td);
+  return Math.floor((toUtc - fromUtc) / 86_400_000);
+}
+
+export interface MissedDayProtectionResult {
+  isConsecutive: boolean;
+  missedDays: number;
+  freezesUsed: number;
+  protectedByFreeze: boolean;
+}
+
+export function evaluateMissedDayProtection(params: {
+  currentDays: number;
+  lastCompletedDayKey: string | null;
+  frozenUntilDay?: string | null;
+  todayDayKey: string;
+  availableFreezes: number;
+  autoProtect: boolean;
+}): MissedDayProtectionResult {
+  if (!params.lastCompletedDayKey || params.currentDays <= 0) {
+    return {
+      isConsecutive: true,
+      missedDays: 0,
+      freezesUsed: 0,
+      protectedByFreeze: false,
+    };
+  }
+
+  const gap = computeDayGap(params.lastCompletedDayKey, params.todayDayKey);
+  if (gap <= 1) {
+    return {
+      isConsecutive: true,
+      missedDays: 0,
+      freezesUsed: 0,
+      protectedByFreeze: false,
+    };
+  }
+
+  if (params.frozenUntilDay && computeDayGap(params.frozenUntilDay, params.todayDayKey) <= 1) {
+    return {
+      isConsecutive: true,
+      missedDays: 0,
+      freezesUsed: 0,
+      protectedByFreeze: true,
+    };
+  }
+
+  const missedDays = gap - 1;
+  const available = Math.max(0, Math.floor(params.availableFreezes));
+  if (params.autoProtect && available >= missedDays) {
+    return {
+      isConsecutive: true,
+      missedDays,
+      freezesUsed: missedDays,
+      protectedByFreeze: true,
+    };
+  }
+
+  return {
+    isConsecutive: false,
+    missedDays,
+    freezesUsed: 0,
+    protectedByFreeze: false,
+  };
+}
+
+export function evaluateManualStreakFreeze(params: {
+  currentDays: number;
+  lastCompletedDayKey: string | null;
+  frozenUntilDay?: string | null;
+  todayDayKey: string;
+  availableFreezes: number;
+}):
+  | {
+      ok: true;
+      freezesUsed: number;
+      nextFrozenUntilDay: string;
+      nextLastCompletedDayKey: string | null;
+    }
+  | { ok: false; reason: string } {
+  if (params.currentDays <= 0) {
+    return { ok: false, reason: 'Start a streak before applying a Streak Freeze.' };
+  }
+  if (params.lastCompletedDayKey === params.todayDayKey) {
+    return { ok: false, reason: 'Today is already completed — no freeze needed.' };
+  }
+  if (params.frozenUntilDay && computeDayGap(params.frozenUntilDay, params.todayDayKey) <= 0) {
+    return { ok: false, reason: 'This streak is already protected by a Streak Freeze today.' };
+  }
+
+  const gap = params.lastCompletedDayKey
+    ? computeDayGap(params.lastCompletedDayKey, params.todayDayKey)
+    : 1;
+  const neededFreezes = gap > 2 ? gap - 1 : 1;
+  const available = Math.max(0, Math.floor(params.availableFreezes));
+
+  if (available < neededFreezes) {
+    return {
+      ok: false,
+      reason:
+        neededFreezes === 1
+          ? 'You have 0 Streak Freezes. Buy one in the Shop first.'
+          : `Requires ${neededFreezes} Streak Freezes to cover ${neededFreezes} missed days (you have ${available}).`,
+    };
+  }
+
+  return {
+    ok: true,
+    freezesUsed: neededFreezes,
+    nextFrozenUntilDay: params.todayDayKey,
+    nextLastCompletedDayKey:
+      gap >= 2 ? getPreviousDayKey(params.todayDayKey) : params.lastCompletedDayKey,
+  };
+}
+
 export function getNextMilestone(currentDays: number): { target: number; remaining: number } {
   const milestones = [7, 14, 30, 50, 60, 90, 100, 120, 140, 180, 200, 365, 500, 1000];
   const target = milestones.find((m) => m > currentDays) ?? currentDays + 50;
@@ -33,10 +153,15 @@ export interface PairCheckInInput {
   currentDays: number;
   longestDays: number;
   lastCompletedDayKey: string | null;
+  frozenUntilDay?: string | null;
   todayDayKey: string;
   userACheckedToday: boolean;
   userBCheckedToday: boolean;
   actorIsA: boolean;
+  availableFreezes?: number;
+  autoProtect?: boolean;
+  dailyCheckinCoins?: number;
+  milestoneBonusCoins?: number;
 }
 
 export interface PairCheckInResult {
@@ -49,6 +174,8 @@ export interface PairCheckInResult {
   newLastCompletedDayKey: string | null;
   coinsAwarded: number;
   milestoneUnlocked: number | null;
+  freezesUsed: number;
+  protectedByFreeze: boolean;
 }
 
 export function evaluatePairCheckIn(input: PairCheckInInput): PairCheckInResult {
@@ -64,6 +191,8 @@ export function evaluatePairCheckIn(input: PairCheckInInput): PairCheckInResult 
       newLastCompletedDayKey: input.lastCompletedDayKey,
       coinsAwarded: 0,
       milestoneUnlocked: null,
+      freezesUsed: 0,
+      protectedByFreeze: false,
     };
   }
 
@@ -71,18 +200,31 @@ export function evaluatePairCheckIn(input: PairCheckInInput): PairCheckInResult 
   const nextB = input.actorIsA ? input.userBCheckedToday : true;
   const bothChecked = nextA && nextB;
 
+  const baseDailyCoins = Math.max(0, input.dailyCheckinCoins ?? 20);
+  const milestoneBonus = Math.max(0, input.milestoneBonusCoins ?? 250);
+
   let newCurrentDays = input.currentDays;
   let newLongestDays = input.longestDays;
   let newLastCompletedDayKey = input.lastCompletedDayKey;
   let streakAdvanced = false;
-  let coinsAwarded = 20; // base daily check-in reward
+  let coinsAwarded = baseDailyCoins;
   let milestoneUnlocked: number | null = null;
+  let freezesUsed = 0;
+  let protectedByFreeze = false;
 
   if (bothChecked && input.lastCompletedDayKey !== input.todayDayKey) {
-    const yesterday = getPreviousDayKey(input.todayDayKey);
-    const isConsecutive =
-      input.lastCompletedDayKey === yesterday || input.lastCompletedDayKey === null;
-    newCurrentDays = isConsecutive ? input.currentDays + 1 : 1;
+    const protection = evaluateMissedDayProtection({
+      currentDays: input.currentDays,
+      lastCompletedDayKey: input.lastCompletedDayKey,
+      frozenUntilDay: input.frozenUntilDay,
+      todayDayKey: input.todayDayKey,
+      availableFreezes: input.availableFreezes ?? 0,
+      autoProtect: input.autoProtect ?? true,
+    });
+    freezesUsed = protection.freezesUsed;
+    protectedByFreeze = protection.protectedByFreeze;
+
+    newCurrentDays = protection.isConsecutive ? input.currentDays + 1 : 1;
     newLongestDays = Math.max(input.longestDays, newCurrentDays);
     newLastCompletedDayKey = input.todayDayKey;
     streakAdvanced = true;
@@ -90,7 +232,7 @@ export function evaluatePairCheckIn(input: PairCheckInInput): PairCheckInResult 
     const milestoneTargets = [7, 14, 30, 50, 60, 90, 100, 120, 140, 180, 365];
     if (milestoneTargets.includes(newCurrentDays)) {
       milestoneUnlocked = newCurrentDays;
-      coinsAwarded += 250;
+      coinsAwarded += milestoneBonus;
     }
   }
 
@@ -104,16 +246,22 @@ export function evaluatePairCheckIn(input: PairCheckInInput): PairCheckInResult 
     newLastCompletedDayKey,
     coinsAwarded,
     milestoneUnlocked,
+    freezesUsed,
+    protectedByFreeze,
   };
 }
 
 export interface GroupCheckInInput {
   currentDays: number;
   lastCompletedDayKey: string | null;
+  frozenUntilDay?: string | null;
   todayDayKey: string;
   checkedMembersTodayCount: number;
   minMembersPerDay: number;
   actorAlreadyCheckedToday: boolean;
+  availableFreezes?: number;
+  autoProtect?: boolean;
+  dailyCheckinCoins?: number;
 }
 
 export interface GroupCheckInResult {
@@ -123,6 +271,8 @@ export interface GroupCheckInResult {
   newCurrentDays: number;
   newLastCompletedDayKey: string | null;
   coinsAwarded: number;
+  freezesUsed: number;
+  protectedByFreeze: boolean;
 }
 
 export function evaluateGroupCheckIn(input: GroupCheckInInput): GroupCheckInResult {
@@ -134,22 +284,35 @@ export function evaluateGroupCheckIn(input: GroupCheckInInput): GroupCheckInResu
       newCurrentDays: input.currentDays,
       newLastCompletedDayKey: input.lastCompletedDayKey,
       coinsAwarded: 0,
+      freezesUsed: 0,
+      protectedByFreeze: false,
     };
   }
 
+  const baseDailyCoins = Math.max(0, input.dailyCheckinCoins ?? 20);
   const newCheckedCount = input.checkedMembersTodayCount + 1;
   let newCurrentDays = input.currentDays;
   let newLastCompletedDayKey = input.lastCompletedDayKey;
   let streakAdvanced = false;
+  let freezesUsed = 0;
+  let protectedByFreeze = false;
 
   if (
     newCheckedCount >= input.minMembersPerDay &&
     input.lastCompletedDayKey !== input.todayDayKey
   ) {
-    const yesterday = getPreviousDayKey(input.todayDayKey);
-    const isConsecutive =
-      input.lastCompletedDayKey === yesterday || input.lastCompletedDayKey === null;
-    newCurrentDays = isConsecutive ? input.currentDays + 1 : 1;
+    const protection = evaluateMissedDayProtection({
+      currentDays: input.currentDays,
+      lastCompletedDayKey: input.lastCompletedDayKey,
+      frozenUntilDay: input.frozenUntilDay,
+      todayDayKey: input.todayDayKey,
+      availableFreezes: input.availableFreezes ?? 0,
+      autoProtect: input.autoProtect ?? true,
+    });
+    freezesUsed = protection.freezesUsed;
+    protectedByFreeze = protection.protectedByFreeze;
+
+    newCurrentDays = protection.isConsecutive ? input.currentDays + 1 : 1;
     newLastCompletedDayKey = input.todayDayKey;
     streakAdvanced = true;
   }
@@ -160,7 +323,9 @@ export function evaluateGroupCheckIn(input: GroupCheckInInput): GroupCheckInResu
     streakAdvanced,
     newCurrentDays,
     newLastCompletedDayKey,
-    coinsAwarded: 20,
+    coinsAwarded: baseDailyCoins,
+    freezesUsed,
+    protectedByFreeze,
   };
 }
 

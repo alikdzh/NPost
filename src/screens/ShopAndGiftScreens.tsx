@@ -1,6 +1,20 @@
-import { useEffect, useState } from 'react';
-import { ArrowUpRight, Flame, Heart, Star, Trophy } from 'lucide-react';
-import type { GiftCatalogItemDTO, PublicUserSummary, WalletSummaryDTO } from '../shared/types';
+import { useCallback, useEffect, useState } from 'react';
+import {
+  ArrowUpRight,
+  Coins,
+  Flame,
+  Heart,
+  ShieldCheck,
+  Snowflake,
+  Star,
+  Trophy,
+} from 'lucide-react';
+import type {
+  GiftCatalogItemDTO,
+  PublicUserSummary,
+  StreakFreezeShopInfoDTO,
+  WalletSummaryDTO,
+} from '../shared/types';
 import { ApiError, apiFetch } from '../lib/api';
 import { useNPostStore } from '../stores/useNPostStore';
 import { AppShell } from '../components/layout/AppShell';
@@ -15,20 +29,145 @@ export function GiftGlyph({ icon, className = 'w-6 h-6' }: { icon: string; class
 }
 
 export function ShopScreen() {
-  const { navigate } = useNPostStore();
+  const { navigate, openModal, refreshUser, showToast } = useNPostStore();
   const [gifts, setGifts] = useState<GiftCatalogItemDTO[]>([]);
+  const [balance, setBalance] = useState<number>(0);
+  const [streakFreeze, setStreakFreeze] = useState<StreakFreezeShopInfoDTO | null>(null);
   const [loading, setLoading] = useState(true);
+  const [buyingFreeze, setBuyingFreeze] = useState(false);
+
+  const loadShop = useCallback(async () => {
+    try {
+      const res = await apiFetch<{
+        balance: number;
+        streakFreeze: StreakFreezeShopInfoDTO;
+        gifts: GiftCatalogItemDTO[];
+      }>('/api/v1/shop/items');
+      setGifts(res.gifts);
+      setBalance(res.balance);
+      setStreakFreeze(res.streakFreeze);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    apiFetch<{ gifts: GiftCatalogItemDTO[] }>('/api/v1/gifts')
-      .then((res) => setGifts(res.gifts))
-      .finally(() => setLoading(false));
-  }, []);
+    loadShop();
+  }, [loadShop]);
+
+  const handleBuyStreakFreeze = async () => {
+    if (!streakFreeze || buyingFreeze) return;
+    setBuyingFreeze(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        newBalance: number;
+        streakFreezeCount: number;
+        maxInventory: number;
+      }>('/api/v1/shop/streak-freeze/buy', {
+        method: 'POST',
+        body: JSON.stringify({
+          quantity: 1,
+          idempotencyKey: `freeze_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        }),
+      });
+      setBalance(res.newBalance);
+      setStreakFreeze((prev) =>
+        prev ? { ...prev, ownedCount: res.streakFreezeCount, maxInventory: res.maxInventory } : prev
+      );
+      await refreshUser();
+      showToast('Streak Freeze added to your inventory!', 'success');
+    } catch (err) {
+      if (err instanceof ApiError && typeof err.data.shortfall === 'number' && err.data.shortfall > 0) {
+        openModal({
+          kind: 'INSUFFICIENT_COINS',
+          cost: Number(err.data.priceCoins || streakFreeze.priceCoins),
+          shortfall: err.data.shortfall,
+        });
+      } else {
+        showToast(err instanceof Error ? err.message : 'Unable to purchase Streak Freeze.', 'error');
+      }
+    } finally {
+      setBuyingFreeze(false);
+    }
+  };
+
+  const inventoryFull = Boolean(
+    streakFreeze && streakFreeze.ownedCount >= streakFreeze.maxInventory
+  );
 
   return (
     <AppShell title="Shop" showBack>
       <div className="p-4 space-y-5 max-w-lg mx-auto">
-        <p className="text-xs text-[#A5A0B5]">Send a little appreciation.</p>
+        <div className="flex items-center justify-between gap-3">
+          <p className="text-xs text-[#A5A0B5]">Protect streaks & send appreciation.</p>
+          <button
+            type="button"
+            onClick={() => navigate('/wallet')}
+            className="px-3 py-1.5 rounded-xl bg-[#181525] border border-white/10 text-xs font-medium text-white flex items-center gap-1.5 tabular-nums shrink-0 hover:border-[#B14AFF]/40"
+          >
+            <Coins className="w-3.5 h-3.5 text-amber-400" />
+            <span>{balance.toLocaleString()}</span>
+          </button>
+        </div>
+
+        {/* Streak Freeze Shop Section */}
+        <div className="space-y-2.5">
+          <h2 className="text-[11px] font-semibold tracking-wider uppercase text-[#706B80]">
+            Streak Protection
+          </h2>
+          {loading || !streakFreeze ? (
+            <div className="npost-card rounded-2xl p-4 text-sm text-[#706B80]">
+              Loading streak items...
+            </div>
+          ) : (
+            <div className="npost-card rounded-2xl p-4 space-y-4 border border-sky-400/20 bg-gradient-to-br from-[#171B2E] via-[#181525] to-[#141220]">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-3 min-w-0">
+                  <div className="w-12 h-12 rounded-2xl bg-sky-500/15 border border-sky-400/30 flex items-center justify-center text-sky-300 shrink-0">
+                    <Snowflake className="w-6 h-6" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <p className="font-display text-base font-bold text-white">Streak Freeze</p>
+                      <span className="px-2 py-0.5 rounded-md bg-sky-500/15 text-sky-300 text-[10px] font-semibold tabular-nums">
+                        Owned {streakFreeze.ownedCount} / {streakFreeze.maxInventory}
+                      </span>
+                    </div>
+                    <p className="text-xs text-[#A5A0B5] mt-1 leading-relaxed">
+                      {streakFreeze.autoProtect
+                        ? 'Automatically shields your active streak if you miss a check-in day, or apply it manually.'
+                        : 'Apply manually from a streak detail page to shield your streak for today.'}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 pt-1 border-t border-white/[0.06]">
+                <div className="flex items-center gap-1.5 text-xs">
+                  <ShieldCheck className="w-4 h-4 text-sky-300 shrink-0" />
+                  <span className="font-mono-num font-semibold text-white tabular-nums">
+                    {streakFreeze.priceCoins.toLocaleString()} coins
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={!streakFreeze.enabled || inventoryFull || buyingFreeze}
+                  onClick={handleBuyStreakFreeze}
+                  className="px-4 py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-45 text-xs font-semibold text-slate-950 min-h-[40px] transition-colors shrink-0"
+                >
+                  {!streakFreeze.enabled
+                    ? 'Unavailable'
+                    : inventoryFull
+                      ? 'Max Owned'
+                      : buyingFreeze
+                        ? 'Buying...'
+                        : 'Buy Streak Freeze'}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
 
         <div className="space-y-2.5">
           <h2 className="text-[11px] font-semibold tracking-wider uppercase text-[#706B80]">
@@ -71,7 +210,9 @@ export function ShopScreen() {
         >
           Support NPost
         </button>
-        <p className="text-center text-xs text-[#706B80]">Gifts are purchased with NPost Coins.</p>
+        <p className="text-center text-xs text-[#706B80]">
+          Shop items & gifts are purchased with NPost Coins.
+        </p>
       </div>
     </AppShell>
   );

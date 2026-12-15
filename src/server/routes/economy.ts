@@ -3,7 +3,13 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { getCollections, isDuplicateKeyError } from '../db/database';
 import { getPublicUserSummary } from '../db/queries';
-import { calculatePremiumExpiry, evaluateGiftTransfer, PREMIUM_PLANS } from '../core/economyRules';
+import {
+  calculatePremiumExpiry,
+  evaluateGiftTransfer,
+  evaluateStreakFreezePurchase,
+  PREMIUM_PLANS,
+} from '../core/economyRules';
+import { getPlatformConfig } from '../core/platformConfig';
 import { asyncHandler, rateLimit, requireActiveAccount, requireAuth } from '../middleware/auth';
 import { realtimeHub } from '../ws';
 import { dispatchNotification, buildTelegramNotificationPayload, sendTelegramBotMessageDetailed } from '../core/notifications';
@@ -18,15 +24,17 @@ router.get(
   asyncHandler(async (req, res) => {
     const db = await getCollections();
     const userId = req.auth!.userId;
-    const [wallet, txs] = await Promise.all([
+    const [wallet, txs, userRow] = await Promise.all([
       db.wallets.findOne({ _id: userId }),
       db.wallet_transactions.find({ userId }).sort({ createdAt: -1 }).limit(50).toArray(),
+      db.users.findOne({ _id: userId }),
     ]);
 
     res.json({
       balance: wallet?.balance ?? 0,
       totalEarned: wallet?.totalEarned ?? 0,
       totalSpent: wallet?.totalSpent ?? 0,
+      streakFreezeCount: userRow?.streakFreezeCount ?? 0,
       transactions: txs.map((t) => ({
         id: t._id,
         type: t.type,
@@ -35,6 +43,197 @@ router.get(
         subtitle: t.subtitle,
         createdAt: t.createdAt,
       })),
+    });
+  })
+);
+
+router.get(
+  '/shop/items',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const userId = req.auth!.userId;
+    const [db, config] = await Promise.all([getCollections(), getPlatformConfig()]);
+    const [gifts, wallet, userRow] = await Promise.all([
+      db.gifts.find({ enabled: true }).sort({ coinPrice: 1 }).toArray(),
+      db.wallets.findOne({ _id: userId }),
+      db.users.findOne({ _id: userId }),
+    ]);
+
+    res.json({
+      balance: wallet?.balance ?? 0,
+      streakFreeze: {
+        enabled: config.streak_freeze_enabled,
+        priceCoins: config.streak_freeze_price_coins,
+        maxInventory: config.streak_freeze_max_inventory,
+        ownedCount: userRow?.streakFreezeCount ?? 0,
+        autoProtect: config.streak_freeze_auto_protect,
+      },
+      gifts: gifts.map((g) => ({
+        id: g._id,
+        slug: g.slug,
+        name: g.name,
+        icon: g.icon,
+        description: g.description,
+        coinPrice: g.coinPrice,
+        category: g.category,
+        enabled: g.enabled,
+      })),
+    });
+  })
+);
+
+const buyStreakFreezeSchema = z.object({
+  quantity: z.number().int().min(1).max(10).optional().default(1),
+  idempotencyKey: z.string().min(8).max(80).optional(),
+});
+
+router.post(
+  '/shop/streak-freeze/buy',
+  requireAuth,
+  requireActiveAccount,
+  rateLimit(15, 60_000),
+  asyncHandler(async (req, res) => {
+    const parsed = buyStreakFreezeSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid purchase request.' });
+      return;
+    }
+
+    const userId = req.auth!.userId;
+    const { quantity, idempotencyKey } = parsed.data;
+    const [db, config] = await Promise.all([getCollections(), getPlatformConfig()]);
+
+    if (config.maintenance_mode && req.auth!.role === 'USER') {
+      res.status(503).json({ error: 'Shop purchases are paused during maintenance mode.' });
+      return;
+    }
+
+    if (idempotencyKey) {
+      const dup = await db.wallet_transactions.findOne({ idempotencyKey });
+      if (dup) {
+        res.status(409).json({ error: 'Duplicate purchase ignored.' });
+        return;
+      }
+    }
+
+    const [wallet, userRow] = await Promise.all([
+      db.wallets.findOne({ _id: userId }),
+      db.users.findOne({ _id: userId }),
+    ]);
+
+    const currentBalance = wallet?.balance ?? 0;
+    const ownedCount = userRow?.streakFreezeCount ?? 0;
+    const evalRes = evaluateStreakFreezePurchase({
+      enabled: config.streak_freeze_enabled,
+      balance: currentBalance,
+      ownedCount,
+      maxInventory: config.streak_freeze_max_inventory,
+      priceCoins: config.streak_freeze_price_coins,
+      quantity,
+    });
+
+    if (!evalRes.ok) {
+      res.status(400).json({
+        ok: false,
+        shortfall: evalRes.shortfall,
+        currentBalance,
+        priceCoins: evalRes.totalCost,
+        ownedCount,
+        maxInventory: config.streak_freeze_max_inventory,
+        error: evalRes.reason,
+        reason: evalRes.reason,
+      });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const debitRes = await db.wallets.updateOne(
+      { _id: userId, balance: { $gte: evalRes.totalCost } },
+      {
+        $inc: { balance: -evalRes.totalCost, totalSpent: evalRes.totalCost },
+        $set: { updatedAt: nowIso },
+      }
+    );
+
+    if (debitRes.modifiedCount === 0) {
+      const latest = await db.wallets.findOne({ _id: userId });
+      const bal = latest?.balance ?? 0;
+      res.status(400).json({
+        ok: false,
+        shortfall: Math.max(0, evalRes.totalCost - bal),
+        currentBalance: bal,
+        priceCoins: evalRes.totalCost,
+        error: 'Insufficient NPost Coins.',
+        reason: 'Insufficient NPost Coins.',
+      });
+      return;
+    }
+
+    const capLimit = config.streak_freeze_max_inventory - quantity;
+    const invRes = await db.users.updateOne(
+      {
+        _id: userId,
+        $or: [
+          { streakFreezeCount: { $exists: false } },
+          { streakFreezeCount: { $lte: capLimit } },
+        ],
+      },
+      { $inc: { streakFreezeCount: quantity } }
+    );
+
+    if (invRes.modifiedCount === 0) {
+      await db.wallets.updateOne(
+        { _id: userId },
+        { $inc: { balance: evalRes.totalCost, totalSpent: -evalRes.totalCost } }
+      );
+      res.status(400).json({
+        ok: false,
+        shortfall: 0,
+        ownedCount,
+        maxInventory: config.streak_freeze_max_inventory,
+        error: `Inventory limit reached (max ${config.streak_freeze_max_inventory} Streak Freezes).`,
+        reason: `Inventory limit reached (max ${config.streak_freeze_max_inventory} Streak Freezes).`,
+      });
+      return;
+    }
+
+    try {
+      await db.wallet_transactions.insertOne({
+        _id: `wtx_${crypto.randomUUID().slice(0, 10)}`,
+        userId,
+        type: 'SHOP_PURCHASE',
+        amount: -evalRes.totalCost,
+        title: quantity > 1 ? `Purchased ${quantity}× Streak Freeze` : 'Purchased Streak Freeze',
+        subtitle: 'Streak Protection',
+        ...(idempotencyKey ? { idempotencyKey } : {}),
+        createdAt: nowIso,
+      });
+    } catch (err) {
+      if (isDuplicateKeyError(err)) {
+        await Promise.all([
+          db.wallets.updateOne(
+            { _id: userId },
+            { $inc: { balance: evalRes.totalCost, totalSpent: -evalRes.totalCost } }
+          ),
+          db.users.updateOne({ _id: userId }, { $inc: { streakFreezeCount: -quantity } }),
+        ]);
+        res.status(409).json({ error: 'Duplicate purchase ignored.' });
+        return;
+      }
+      throw err;
+    }
+
+    const [updatedWallet, updatedUser] = await Promise.all([
+      db.wallets.findOne({ _id: userId }),
+      db.users.findOne({ _id: userId }),
+    ]);
+
+    res.json({
+      ok: true,
+      newBalance: updatedWallet?.balance ?? evalRes.newBalance,
+      streakFreezeCount: updatedUser?.streakFreezeCount ?? evalRes.newOwnedCount,
+      maxInventory: config.streak_freeze_max_inventory,
+      priceCoins: config.streak_freeze_price_coins,
     });
   })
 );
@@ -81,7 +280,12 @@ router.post(
 
     const senderId = req.auth!.userId;
     const { giftId, recipientId, message, idempotencyKey } = parsed.data;
-    const db = await getCollections();
+    const [db, config] = await Promise.all([getCollections(), getPlatformConfig()]);
+
+    if (config.maintenance_mode && req.auth!.role === 'USER') {
+      res.status(503).json({ error: 'Gift sending is paused during maintenance mode.' });
+      return;
+    }
 
     if (idempotencyKey) {
       const dup = await db.wallet_transactions.findOne({ idempotencyKey });
@@ -114,6 +318,7 @@ router.post(
       recipientBalance: recipientWallet?.balance ?? 0,
       giftPrice: gift.coinPrice,
       giftEnabled: gift.enabled,
+      recipientSharePercent: config.gift_recipient_share_percent,
     });
 
     if (!evalRes.ok) {
@@ -246,7 +451,13 @@ router.post(
       return;
     }
 
-    const pkg = COIN_PACKAGES[parsed.data.packageCode];
+    const config = await getPlatformConfig();
+    const dynamicPackages = {
+      COINS_500: { coins: 500, stars: config.coin_pack_500_stars, title: '500 NPost Coins' },
+      COINS_1200: { coins: 1200, stars: config.coin_pack_1200_stars, title: '1,200 NPost Coins' },
+      COINS_3000: { coins: 3000, stars: config.coin_pack_3000_stars, title: '3,000 NPost Coins' },
+    };
+    const pkg = dynamicPackages[parsed.data.packageCode];
     const botToken = process.env.TELEGRAM_BOT_TOKEN;
     if (!botToken) {
       res.status(503).json({

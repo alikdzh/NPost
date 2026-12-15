@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { BellRing, Check, Flame, Heart, Infinity as InfinityIcon, LogOut } from 'lucide-react';
+import { BellRing, Check, Flame, Heart, Infinity as InfinityIcon, LogOut, ShieldCheck, Snowflake } from 'lucide-react';
 import type { CoupleStreakDTO, FriendStreakDTO, GroupStreakDTO } from '../shared/types';
 import { apiFetch } from '../lib/api';
 import { useNPostStore } from '../stores/useNPostStore';
@@ -7,9 +7,10 @@ import { AppShell } from '../components/layout/AppShell';
 import { RoleBadge, UserAvatar } from '../components/badges/RoleBadge';
 
 export function FriendStreakDetailScreen({ streakId }: { streakId: string }) {
-  const { currentUser, openModal, refreshUser, showToast } = useNPostStore();
+  const { currentUser, openModal, refreshUser, showToast, navigate } = useNPostStore();
   const [streak, setStreak] = useState<FriendStreakDTO | null>(null);
   const [checking, setChecking] = useState(false);
+  const [freezing, setFreezing] = useState(false);
 
   const load = useCallback(async () => {
     const res = await apiFetch<{ streak: FriendStreakDTO }>(`/api/v1/streaks/friends/${streakId}`);
@@ -24,12 +25,21 @@ export function FriendStreakDetailScreen({ streakId }: { streakId: string }) {
     if (!streak || streak.myCheckedInToday || checking) return;
     setChecking(true);
     try {
-      const res = await apiFetch<{ newDays: number; nextMilestone?: number; coinsAwarded: number }>(
-        `/api/v1/streaks/${streak.kind.toLowerCase()}/${streak.id}/check-in`,
-        { method: 'POST' }
-      );
+      const res = await apiFetch<{
+        newDays: number;
+        nextMilestone?: number;
+        coinsAwarded: number;
+        protectedByFreeze?: boolean;
+        freezesUsed?: number;
+      }>(`/api/v1/streaks/${streak.kind.toLowerCase()}/${streak.id}/check-in`, { method: 'POST' });
       await load();
       await refreshUser();
+      if (res.protectedByFreeze && (res.freezesUsed ?? 0) > 0) {
+        showToast(
+          `Streak Freeze auto-protected your streak (${res.freezesUsed} used)!`,
+          'success'
+        );
+      }
       openModal({
         kind: 'CHECKIN_SUCCESS',
         days: res.newDays,
@@ -40,6 +50,31 @@ export function FriendStreakDetailScreen({ streakId }: { streakId: string }) {
       showToast(err instanceof Error ? err.message : 'Check-in failed.', 'error');
     } finally {
       setChecking(false);
+    }
+  };
+
+  const handleUseFreeze = async () => {
+    if (!streak || freezing) return;
+    if ((currentUser?.streakFreezeCount ?? 0) <= 0) {
+      navigate('/shop');
+      return;
+    }
+    setFreezing(true);
+    try {
+      const res = await apiFetch<{ freezesUsed: number; remainingFreezes: number }>(
+        `/api/v1/streaks/friend/${streak.id}/freeze`,
+        { method: 'POST' }
+      );
+      await load();
+      await refreshUser();
+      showToast(
+        `Protected with Streak Freeze (${res.remainingFreezes} left).`,
+        'success'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to apply Streak Freeze.', 'error');
+    } finally {
+      setFreezing(false);
     }
   };
 
@@ -111,6 +146,44 @@ export function FriendStreakDetailScreen({ streakId }: { streakId: string }) {
             </button>
           </div>
 
+          {/* Streak Freeze Shield */}
+          <div className="npost-card rounded-2xl p-4 flex items-center justify-between gap-3 border border-sky-400/20">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-sky-500/15 text-sky-300 flex items-center justify-center shrink-0">
+                <Snowflake className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-white">
+                  {streak.freezeProtectedToday ? 'Streak Frozen Today' : 'Streak Freeze Shield'}
+                </p>
+                <p className="text-[11px] text-[#A5A0B5]">
+                  {streak.freezeProtectedToday
+                    ? 'Protected from breaking today.'
+                    : `${currentUser.streakFreezeCount ?? 0} available in inventory`}
+                </p>
+              </div>
+            </div>
+            {streak.freezeProtectedToday ? (
+              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-500/15 text-sky-300 text-[11px] font-semibold shrink-0">
+                <ShieldCheck className="w-3.5 h-3.5" />
+                Protected
+              </span>
+            ) : !streak.myCheckedInToday ? (
+              <button
+                type="button"
+                disabled={freezing}
+                onClick={handleUseFreeze}
+                className="px-3 py-2 rounded-xl bg-sky-500/15 border border-sky-400/30 text-sky-300 text-xs font-semibold hover:bg-sky-500/25 shrink-0"
+              >
+                {(currentUser.streakFreezeCount ?? 0) > 0
+                  ? freezing
+                    ? 'Freezing...'
+                    : 'Use Freeze'
+                  : 'Get Freeze'}
+              </button>
+            ) : null}
+          </div>
+
           {/* Shared Activity Calendar Grid */}
           <div className="npost-card rounded-2xl p-4 space-y-3">
             <div className="flex items-center justify-between text-[11px] font-semibold tracking-wider uppercase text-[#706B80]">
@@ -157,9 +230,10 @@ export function FriendStreakDetailScreen({ streakId }: { streakId: string }) {
 }
 
 export function CoupleStreakDetailScreen({ streakId }: { streakId: string }) {
-  const { currentUser, openModal, refreshUser, showToast } = useNPostStore();
+  const { currentUser, openModal, refreshUser, showToast, navigate } = useNPostStore();
   const [streak, setStreak] = useState<CoupleStreakDTO | null>(null);
   const [checking, setChecking] = useState(false);
+  const [freezing, setFreezing] = useState(false);
 
   const load = useCallback(async () => {
     const res = await apiFetch<{ streak: CoupleStreakDTO }>(`/api/v1/streaks/couples/${streakId}`);
@@ -174,12 +248,21 @@ export function CoupleStreakDetailScreen({ streakId }: { streakId: string }) {
     if (!streak || streak.myCheckedInToday || checking) return;
     setChecking(true);
     try {
-      const res = await apiFetch<{ newDays: number; nextMilestone?: number; coinsAwarded: number }>(
-        `/api/v1/streaks/couple/${streak.id}/check-in`,
-        { method: 'POST' }
-      );
+      const res = await apiFetch<{
+        newDays: number;
+        nextMilestone?: number;
+        coinsAwarded: number;
+        protectedByFreeze?: boolean;
+        freezesUsed?: number;
+      }>(`/api/v1/streaks/couple/${streak.id}/check-in`, { method: 'POST' });
       await load();
       await refreshUser();
+      if (res.protectedByFreeze && (res.freezesUsed ?? 0) > 0) {
+        showToast(
+          `Streak Freeze auto-protected your couple streak (${res.freezesUsed} used)!`,
+          'success'
+        );
+      }
       openModal({
         kind: 'CHECKIN_SUCCESS',
         days: res.newDays,
@@ -190,6 +273,31 @@ export function CoupleStreakDetailScreen({ streakId }: { streakId: string }) {
       showToast(err instanceof Error ? err.message : 'Check-in failed.', 'error');
     } finally {
       setChecking(false);
+    }
+  };
+
+  const handleUseFreeze = async () => {
+    if (!streak || freezing) return;
+    if ((currentUser?.streakFreezeCount ?? 0) <= 0) {
+      navigate('/shop');
+      return;
+    }
+    setFreezing(true);
+    try {
+      const res = await apiFetch<{ freezesUsed: number; remainingFreezes: number }>(
+        `/api/v1/streaks/couple/${streak.id}/freeze`,
+        { method: 'POST' }
+      );
+      await load();
+      await refreshUser();
+      showToast(
+        `Protected couple streak with Streak Freeze (${res.remainingFreezes} left).`,
+        'success'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to apply Streak Freeze.', 'error');
+    } finally {
+      setFreezing(false);
     }
   };
 
@@ -254,6 +362,43 @@ export function CoupleStreakDetailScreen({ streakId }: { streakId: string }) {
             </button>
           </div>
 
+          <div className="npost-card rounded-2xl p-4 flex items-center justify-between gap-3 border border-sky-400/20">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-sky-500/15 text-sky-300 flex items-center justify-center shrink-0">
+                <Snowflake className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-white">
+                  {streak.freezeProtectedToday ? 'Streak Frozen Today' : 'Streak Freeze Shield'}
+                </p>
+                <p className="text-[11px] text-[#A5A0B5]">
+                  {streak.freezeProtectedToday
+                    ? 'Protected from breaking today.'
+                    : `${currentUser.streakFreezeCount ?? 0} available in inventory`}
+                </p>
+              </div>
+            </div>
+            {streak.freezeProtectedToday ? (
+              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-500/15 text-sky-300 text-[11px] font-semibold shrink-0">
+                <ShieldCheck className="w-3.5 h-3.5" />
+                Protected
+              </span>
+            ) : !streak.myCheckedInToday ? (
+              <button
+                type="button"
+                disabled={freezing}
+                onClick={handleUseFreeze}
+                className="px-3 py-2 rounded-xl bg-sky-500/15 border border-sky-400/30 text-sky-300 text-xs font-semibold hover:bg-sky-500/25 shrink-0"
+              >
+                {(currentUser.streakFreezeCount ?? 0) > 0
+                  ? freezing
+                    ? 'Freezing...'
+                    : 'Use Freeze'
+                  : 'Get Freeze'}
+              </button>
+            ) : null}
+          </div>
+
           {/* Milestone Path */}
           <div className="npost-card rounded-2xl p-4 space-y-3">
             <p className="text-[11px] font-semibold tracking-wider uppercase text-[#706B80]">
@@ -297,9 +442,10 @@ export function CoupleStreakDetailScreen({ streakId }: { streakId: string }) {
 }
 
 export function GroupStreakDetailScreen({ groupId }: { groupId: string }) {
-  const { openModal, refreshUser, showToast } = useNPostStore();
+  const { currentUser, openModal, refreshUser, showToast, navigate } = useNPostStore();
   const [group, setGroup] = useState<GroupStreakDTO | null>(null);
   const [busy, setBusy] = useState(false);
+  const [freezing, setFreezing] = useState(false);
 
   const load = useCallback(async () => {
     const res = await apiFetch<{ group: GroupStreakDTO }>(`/api/v1/streaks/groups/${groupId}`);
@@ -314,12 +460,20 @@ export function GroupStreakDetailScreen({ groupId }: { groupId: string }) {
     if (!group || group.myCheckedInToday || busy) return;
     setBusy(true);
     try {
-      const res = await apiFetch<{ newDays: number; coinsAwarded: number }>(
-        `/api/v1/streaks/group/${group.id}/check-in`,
-        { method: 'POST' }
-      );
+      const res = await apiFetch<{
+        newDays: number;
+        coinsAwarded: number;
+        protectedByFreeze?: boolean;
+        freezesUsed?: number;
+      }>(`/api/v1/streaks/group/${group.id}/check-in`, { method: 'POST' });
       await load();
       await refreshUser();
+      if (res.protectedByFreeze && (res.freezesUsed ?? 0) > 0) {
+        showToast(
+          `Streak Freeze auto-protected your group streak (${res.freezesUsed} used)!`,
+          'success'
+        );
+      }
       openModal({
         kind: 'CHECKIN_SUCCESS',
         days: res.newDays,
@@ -330,6 +484,31 @@ export function GroupStreakDetailScreen({ groupId }: { groupId: string }) {
       showToast(err instanceof Error ? err.message : 'Check-in failed.', 'error');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleUseFreeze = async () => {
+    if (!group || freezing) return;
+    if ((currentUser?.streakFreezeCount ?? 0) <= 0) {
+      navigate('/shop');
+      return;
+    }
+    setFreezing(true);
+    try {
+      const res = await apiFetch<{ freezesUsed: number; remainingFreezes: number }>(
+        `/api/v1/streaks/group/${group.id}/freeze`,
+        { method: 'POST' }
+      );
+      await load();
+      await refreshUser();
+      showToast(
+        `Protected group streak with Streak Freeze (${res.remainingFreezes} left).`,
+        'success'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to apply Streak Freeze.', 'error');
+    } finally {
+      setFreezing(false);
     }
   };
 
@@ -408,6 +587,43 @@ export function GroupStreakDetailScreen({ groupId }: { groupId: string }) {
                 Check-in
               </button>
             )}
+          </div>
+
+          <div className="npost-card rounded-2xl p-4 flex items-center justify-between gap-3 border border-sky-400/20">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-sky-500/15 text-sky-300 flex items-center justify-center shrink-0">
+                <Snowflake className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-white">
+                  {group.freezeProtectedToday ? 'Streak Frozen Today' : 'Streak Freeze Shield'}
+                </p>
+                <p className="text-[11px] text-[#A5A0B5]">
+                  {group.freezeProtectedToday
+                    ? 'Protected from breaking today.'
+                    : `${currentUser?.streakFreezeCount ?? 0} available in inventory`}
+                </p>
+              </div>
+            </div>
+            {group.freezeProtectedToday ? (
+              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-500/15 text-sky-300 text-[11px] font-semibold shrink-0">
+                <ShieldCheck className="w-3.5 h-3.5" />
+                Protected
+              </span>
+            ) : !group.myCheckedInToday ? (
+              <button
+                type="button"
+                disabled={freezing}
+                onClick={handleUseFreeze}
+                className="px-3 py-2 rounded-xl bg-sky-500/15 border border-sky-400/30 text-sky-300 text-xs font-semibold hover:bg-sky-500/25 shrink-0"
+              >
+                {(currentUser?.streakFreezeCount ?? 0) > 0
+                  ? freezing
+                    ? 'Freezing...'
+                    : 'Use Freeze'
+                  : 'Get Freeze'}
+              </button>
+            ) : null}
           </div>
 
           <div className="space-y-2.5">

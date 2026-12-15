@@ -9,6 +9,7 @@ import {
   parseAndValidateImageDataUrl,
   resolveTelegramLoginAvatarUpdate,
 } from '../core/mediaValidation';
+import { getPlatformConfig } from '../core/platformConfig';
 import { asyncHandler, createSessionForUser, rateLimit, requireAuth } from '../middleware/auth';
 import { DEFAULT_ROLE_PERMISSIONS, resolveEnvAssignedRole } from '../core/rbac';
 import { ROLE_HIERARCHY, type RoleName } from '../../shared/types';
@@ -99,8 +100,17 @@ router.post(
       tgUser.photo_url && isAllowedProfileMediaUrl(tgUser.photo_url) ? tgUser.photo_url : null;
 
     let userRow = await db.users.findOne({ telegramId: tgId });
+    const config = await getPlatformConfig();
 
     if (!userRow) {
+      const envRole = resolveEnvAssignedRole(tgId);
+      if (!config.allow_public_registration && !envRole) {
+        res.status(403).json({
+          error: 'New registrations are currently closed by administrator.',
+        });
+        return;
+      }
+
       const newId = `u_${crypto.randomUUID().slice(0, 10)}`;
       let baseUsername = (tgUser.username || `tg_${tgId}`).toLowerCase().replace(/[^a-z0-9_]/g, '');
       const existingUsername = await db.users.findOne({ username: baseUsername });
@@ -136,7 +146,6 @@ router.post(
         incomingPhotoUrl = `/api/v1/media/${mediaId}`;
       }
 
-      const envRole = resolveEnvAssignedRole(tgId);
       const assignedRole: RoleName = envRole ?? 'USER';
       const categoryLabel =
         assignedRole === 'DEVELOPER'
@@ -169,16 +178,18 @@ router.post(
         currentStreakDays: 0,
         totalStreakDays: 0,
         longestStreakDays: 0,
+        streakFreezeCount: 0,
         createdAt: nowIso,
       };
       await db.users.insertOne(newUserDoc);
 
+      const starterCoins = config.starter_coins;
       await Promise.all([
         db.wallets.insertOne({
           _id: newId,
           userId: newId,
-          balance: 250,
-          totalEarned: 250,
+          balance: starterCoins,
+          totalEarned: starterCoins,
           totalSpent: 0,
           updatedAt: nowIso,
         }),
@@ -186,7 +197,7 @@ router.post(
           _id: `wtx_${crypto.randomUUID().slice(0, 10)}`,
           userId: newId,
           type: 'DAILY_CHECKIN',
-          amount: 250,
+          amount: starterCoins,
           title: 'Welcome to NPost',
           subtitle: 'Account created',
           createdAt: nowIso,
@@ -201,6 +212,8 @@ router.post(
           notificationsStreaks: true,
           notificationsGifts: true,
           notificationsTelegramBot: true,
+          streakReminderEnabled: true,
+          streakReminderTime: config.default_streak_reminder_time,
           theme: 'OBSIDIAN_VIOLET',
           language: 'en',
         }),

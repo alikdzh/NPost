@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { Router } from 'express';
+import { Router, type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
 import {
   executeAdminDatabaseWipe,
@@ -9,6 +9,14 @@ import {
 import { escapeMongoRegex } from '../db/config';
 import { canAssignRole, DEFAULT_ROLE_PERMISSIONS } from '../core/rbac';
 import { computeAdminStreakSync, getLocalDayKey } from '../core/streakRules';
+import {
+  CONFIG_DEFINITIONS,
+  CORE_SEEDED_SETTING_KEYS,
+  getDefaultPlatformConfig,
+  getRuntimeEnvSummary,
+  resolvePlatformConfig,
+  validateConfigUpdates,
+} from '../core/platformConfig';
 import {
   asyncHandler,
   requireAuth,
@@ -22,6 +30,16 @@ import { realtimeHub } from '../ws';
 const router = Router();
 
 router.use(requireAuth, requireElevatedStaff);
+
+function requireDeveloperOnly(req: Request, res: Response, next: NextFunction): void {
+  if (!req.auth || req.auth.role !== 'DEVELOPER') {
+    res.status(403).json({
+      error: 'Restricted: Developer role required to access this configuration.',
+    });
+    return;
+  }
+  next();
+}
 
 async function recordAudit(params: {
   actorId: string;
@@ -1408,6 +1426,192 @@ router.post(
       ok: true,
       wipedDatabases: result.wipedDatabases,
       stats: result.stats,
+    });
+  })
+);
+
+router.get(
+  '/developer/config',
+  requireDeveloperOnly,
+  asyncHandler(async (_req, res) => {
+    const db = await getCollections();
+    const rows = await db.platform_settings.find().toArray();
+    const values = resolvePlatformConfig(rows);
+    const defaults = getDefaultPlatformConfig();
+    const rowMap = new Map(rows.map((r) => [r.key, r]));
+
+    const updatedMeta: Record<
+      string,
+      { updatedAt: string | null; updatedBy: string | null; isOverridden: boolean }
+    > = {};
+    for (const def of CONFIG_DEFINITIONS) {
+      const row = rowMap.get(def.key);
+      updatedMeta[def.key] = {
+        updatedAt: row?.updatedAt ?? null,
+        updatedBy: row?.updatedBy ?? null,
+        isOverridden: values[def.key] !== defaults[def.key],
+      };
+    }
+
+    res.json({
+      definitions: CONFIG_DEFINITIONS,
+      values,
+      updatedMeta,
+      runtime: getRuntimeEnvSummary(),
+    });
+  })
+);
+
+const developerConfigUpdateSchema = z.object({
+  updates: z.record(z.string(), z.unknown()),
+  reason: z.string().trim().max(200).optional(),
+});
+
+router.put(
+  '/developer/config',
+  requireDeveloperOnly,
+  asyncHandler(async (req, res) => {
+    const parsed = developerConfigUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid configuration payload.' });
+      return;
+    }
+
+    const validated = validateConfigUpdates(parsed.data.updates);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+
+    const db = await getCollections();
+    const existingRows = await db.platform_settings.find().toArray();
+    const prevSnapshot = resolvePlatformConfig(existingRows);
+    const nowIso = new Date().toISOString();
+
+    for (const entry of validated.entries) {
+      await db.platform_settings.updateOne(
+        { _id: entry.key },
+        {
+          $set: {
+            key: entry.key,
+            value: entry.serializedValue,
+            updatedBy: req.auth!.userId,
+            updatedAt: nowIso,
+          },
+        },
+        { upsert: true }
+      );
+    }
+
+    const freshRows = await db.platform_settings.find().toArray();
+    const nextSnapshot = resolvePlatformConfig(freshRows);
+    const changedKeys = validated.entries.map((e) => e.key);
+
+    await recordAudit({
+      actorId: req.auth!.userId,
+      actorRole: req.auth!.role,
+      action: 'DEVELOPER_CONFIG_UPDATED',
+      targetEntity: 'DEVELOPER_CONFIG',
+      targetId: changedKeys.join(',').slice(0, 100),
+      previousState: Object.fromEntries(changedKeys.map((k) => [k, prevSnapshot[k]])),
+      newState: Object.fromEntries(changedKeys.map((k) => [k, nextSnapshot[k]])),
+      reason: parsed.data.reason || `Updated ${changedKeys.length} developer config setting(s)`,
+      ip: req.ip,
+    });
+
+    const defaults = getDefaultPlatformConfig();
+    const rowMap = new Map(freshRows.map((r) => [r.key, r]));
+    const updatedMeta: Record<
+      string,
+      { updatedAt: string | null; updatedBy: string | null; isOverridden: boolean }
+    > = {};
+    for (const def of CONFIG_DEFINITIONS) {
+      const row = rowMap.get(def.key);
+      updatedMeta[def.key] = {
+        updatedAt: row?.updatedAt ?? null,
+        updatedBy: row?.updatedBy ?? null,
+        isOverridden: nextSnapshot[def.key] !== defaults[def.key],
+      };
+    }
+
+    res.json({
+      ok: true,
+      definitions: CONFIG_DEFINITIONS,
+      values: nextSnapshot,
+      updatedMeta,
+      runtime: getRuntimeEnvSummary(),
+    });
+  })
+);
+
+router.post(
+  '/developer/config/reset',
+  requireDeveloperOnly,
+  asyncHandler(async (req, res) => {
+    const db = await getCollections();
+    const existingRows = await db.platform_settings.find().toArray();
+    const prevSnapshot = resolvePlatformConfig(existingRows);
+    const defaults = getDefaultPlatformConfig();
+    const nowIso = new Date().toISOString();
+
+    const nonCoreKeys = CONFIG_DEFINITIONS.map((d) => d.key).filter(
+      (k) => !CORE_SEEDED_SETTING_KEYS.has(k)
+    );
+    if (nonCoreKeys.length > 0) {
+      await db.platform_settings.deleteMany({ _id: { $in: nonCoreKeys } });
+    }
+
+    for (const coreKey of CORE_SEEDED_SETTING_KEYS) {
+      const defVal = defaults[coreKey as keyof typeof defaults];
+      await db.platform_settings.updateOne(
+        { _id: coreKey },
+        {
+          $set: {
+            key: coreKey,
+            value: String(defVal),
+            updatedBy: req.auth!.userId,
+            updatedAt: nowIso,
+          },
+        },
+        { upsert: true }
+      );
+    }
+
+    const freshRows = await db.platform_settings.find().toArray();
+    const nextSnapshot = resolvePlatformConfig(freshRows);
+
+    await recordAudit({
+      actorId: req.auth!.userId,
+      actorRole: req.auth!.role,
+      action: 'DEVELOPER_CONFIG_RESET',
+      targetEntity: 'DEVELOPER_CONFIG',
+      targetId: 'all',
+      previousState: prevSnapshot,
+      newState: nextSnapshot,
+      reason: 'Reset developer configuration to defaults',
+      ip: req.ip,
+    });
+
+    const rowMap = new Map(freshRows.map((r) => [r.key, r]));
+    const updatedMeta: Record<
+      string,
+      { updatedAt: string | null; updatedBy: string | null; isOverridden: boolean }
+    > = {};
+    for (const def of CONFIG_DEFINITIONS) {
+      const row = rowMap.get(def.key);
+      updatedMeta[def.key] = {
+        updatedAt: row?.updatedAt ?? null,
+        updatedBy: row?.updatedBy ?? null,
+        isOverridden: nextSnapshot[def.key] !== defaults[def.key],
+      };
+    }
+
+    res.json({
+      ok: true,
+      definitions: CONFIG_DEFINITIONS,
+      values: nextSnapshot,
+      updatedMeta,
+      runtime: getRuntimeEnvSummary(),
     });
   })
 );

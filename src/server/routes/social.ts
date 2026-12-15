@@ -13,6 +13,7 @@ import {
 } from '../core/mediaValidation';
 import { realtimeHub } from '../ws';
 import { dispatchNotification } from '../core/notifications';
+import { getPlatformConfig } from '../core/platformConfig';
 import type { CommentDTO, UserSearchResultDTO } from '../../shared/types';
 
 const router = Router();
@@ -101,7 +102,7 @@ const createPostSchema = z.object({
     .string()
     .trim()
     .min(1, 'Post content cannot be empty.')
-    .max(300, 'Max 300 characters.'),
+    .max(2000, 'Max 2000 characters.'),
   hashtags: z.array(z.string().max(40)).max(8).optional(),
   mediaUrls: z
     .array(
@@ -130,6 +131,22 @@ router.post(
     const parsed = createPostSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid post data.' });
+      return;
+    }
+
+    const config = await getPlatformConfig();
+    if (config.maintenance_mode && req.auth!.role === 'USER') {
+      res.status(503).json({ error: 'NPost is temporarily in maintenance mode.' });
+      return;
+    }
+    if (parsed.data.isAnonymous && !config.allow_anonymous_posts) {
+      res.status(403).json({ error: 'Anonymous posting is currently disabled by administrator.' });
+      return;
+    }
+    if (parsed.data.content.length > config.max_post_length) {
+      res.status(400).json({
+        error: `Max ${config.max_post_length} characters allowed.`,
+      });
       return;
     }
 

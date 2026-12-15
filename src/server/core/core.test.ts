@@ -13,7 +13,10 @@ import {
 import { signSessionToken, verifySessionToken, verifyTelegramInitData } from './telegramAuth';
 import {
   computeAdminStreakSync,
+  computeDayGap,
   evaluateGroupCheckIn,
+  evaluateManualStreakFreeze,
+  evaluateMissedDayProtection,
   evaluatePairCheckIn,
   getLocalClockParts,
   getLocalDayKey,
@@ -22,7 +25,16 @@ import {
   isValidReminderTime,
   shouldSendDailyStreakReminder,
 } from './streakRules';
-import { calculatePremiumExpiry, evaluateGiftTransfer } from './economyRules';
+import {
+  calculatePremiumExpiry,
+  evaluateGiftTransfer,
+  evaluateStreakFreezePurchase,
+} from './economyRules';
+import {
+  getDefaultPlatformConfig,
+  resolvePlatformConfig,
+  validateConfigUpdates,
+} from './platformConfig';
 import {
   isAllowedProfileMediaUrl,
   parseAndValidateImageDataUrl,
@@ -597,6 +609,154 @@ test('sendTelegramBotMessage retries without web_app buttons on 400 rejection an
   assert.equal(retryMarkup.inline_keyboard.length, 1);
   assert.equal(retryMarkup.inline_keyboard[0][0].callback_data, 'cmd:streaks');
 });
+
+test('Streak Freeze shop purchase rules enforce enabled toggle, balance shortfall, and inventory cap', () => {
+  const okBuy = evaluateStreakFreezePurchase({
+    enabled: true,
+    balance: 400,
+    ownedCount: 1,
+    maxInventory: 5,
+    priceCoins: 150,
+    quantity: 1,
+  });
+  assert.equal(okBuy.ok, true);
+  assert.equal(okBuy.newBalance, 250);
+  assert.equal(okBuy.newOwnedCount, 2);
+
+  const lowCoins = evaluateStreakFreezePurchase({
+    enabled: true,
+    balance: 50,
+    ownedCount: 0,
+    maxInventory: 5,
+    priceCoins: 150,
+  });
+  assert.equal(lowCoins.ok, false);
+  assert.equal(lowCoins.shortfall, 100);
+
+  const capped = evaluateStreakFreezePurchase({
+    enabled: true,
+    balance: 1000,
+    ownedCount: 5,
+    maxInventory: 5,
+    priceCoins: 150,
+  });
+  assert.equal(capped.ok, false);
+
+  const disabled = evaluateStreakFreezePurchase({
+    enabled: false,
+    balance: 1000,
+    ownedCount: 0,
+    maxInventory: 5,
+    priceCoins: 150,
+  });
+  assert.equal(disabled.ok, false);
+});
+
+test('Streak Freeze protects missed check-in days automatically and supports manual freeze', () => {
+  assert.equal(computeDayGap('2026-12-13', '2026-12-15'), 2);
+
+  // Missed 1 day (last completed Dec 13, checking in Dec 15) with 1 freeze -> preserved & advances!
+  const protectedPair = evaluatePairCheckIn({
+    currentDays: 14,
+    longestDays: 20,
+    lastCompletedDayKey: '2026-12-13',
+    todayDayKey: '2026-12-15',
+    userACheckedToday: false,
+    userBCheckedToday: true,
+    actorIsA: true,
+    availableFreezes: 1,
+    autoProtect: true,
+    dailyCheckinCoins: 25,
+    milestoneBonusCoins: 300,
+  });
+  assert.equal(protectedPair.protectedByFreeze, true);
+  assert.equal(protectedPair.freezesUsed, 1);
+  assert.equal(protectedPair.newCurrentDays, 15);
+  assert.equal(protectedPair.coinsAwarded, 25);
+
+  // Missed 2 days (last completed Dec 12, today Dec 15) with only 1 freeze -> insufficient, resets to 1
+  const brokenPair = evaluatePairCheckIn({
+    currentDays: 14,
+    longestDays: 20,
+    lastCompletedDayKey: '2026-12-12',
+    todayDayKey: '2026-12-15',
+    userACheckedToday: false,
+    userBCheckedToday: true,
+    actorIsA: true,
+    availableFreezes: 1,
+    autoProtect: true,
+  });
+  assert.equal(brokenPair.protectedByFreeze, false);
+  assert.equal(brokenPair.freezesUsed, 0);
+  assert.equal(brokenPair.newCurrentDays, 1);
+
+  // Manual freeze shields today without breaking streak
+  const manual = evaluateManualStreakFreeze({
+    currentDays: 10,
+    lastCompletedDayKey: '2026-12-14',
+    todayDayKey: '2026-12-15',
+    availableFreezes: 2,
+  });
+  assert.equal(manual.ok, true);
+  if (manual.ok) {
+    assert.equal(manual.freezesUsed, 1);
+    assert.equal(manual.nextFrozenUntilDay, '2026-12-15');
+  }
+
+  // Subsequent check-in while frozenUntilDay covers today does NOT spend another freeze
+  const afterManual = evaluateMissedDayProtection({
+    currentDays: 10,
+    lastCompletedDayKey: '2026-12-13',
+    frozenUntilDay: '2026-12-14',
+    todayDayKey: '2026-12-15',
+    availableFreezes: 1,
+    autoProtect: true,
+  });
+  assert.equal(afterManual.isConsecutive, true);
+  assert.equal(afterManual.freezesUsed, 0);
+  assert.equal(afterManual.protectedByFreeze, true);
+});
+
+test('Developer platform config resolves overrides, validates bounds, and supports custom gift split', () => {
+  const defaults = getDefaultPlatformConfig();
+  assert.equal(defaults.starter_coins, 5);
+  assert.equal(defaults.streak_freeze_price_coins, 150);
+
+  const resolved = resolvePlatformConfig([
+    { key: 'starter_coins', value: '50' },
+    { key: 'streak_freeze_enabled', value: 'false' },
+    { key: 'bot_username', value: '@MyCustomBot' },
+  ]);
+  assert.equal(resolved.starter_coins, 50);
+  assert.equal(resolved.streak_freeze_enabled, false);
+  assert.equal(resolved.bot_username, 'MyCustomBot');
+
+  const invalid = validateConfigUpdates({ starter_coins: -10 });
+  assert.equal(invalid.ok, false);
+
+  const invalidTime = validateConfigUpdates({ default_streak_reminder_time: '99:00' });
+  assert.equal(invalidTime.ok, false);
+
+  const valid = validateConfigUpdates({
+    starter_coins: 25,
+    streak_freeze_price_coins: 90,
+    allow_public_registration: false,
+  });
+  assert.equal(valid.ok, true);
+
+  const customGift = evaluateGiftTransfer({
+    senderId: 'u1',
+    recipientId: 'u2',
+    senderBalance: 500,
+    recipientBalance: 100,
+    giftPrice: 100,
+    giftEnabled: true,
+    recipientSharePercent: 90,
+  });
+  assert.equal(customGift.ok, true);
+  assert.equal(customGift.newRecipientBalance, 190);
+});
+
 
 
 

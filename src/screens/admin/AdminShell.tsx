@@ -16,6 +16,7 @@ import {
   PanelLeftOpen,
   Settings,
   ShieldAlert,
+  SlidersHorizontal,
   Users,
   X,
 } from 'lucide-react';
@@ -28,6 +29,7 @@ interface AdminNavItem {
   label: string;
   Icon: typeof LayoutDashboard;
   permission?: PermissionKey;
+  developerOnly?: boolean;
 }
 
 const ADMIN_NAV_ITEMS: AdminNavItem[] = [
@@ -43,6 +45,12 @@ const ADMIN_NAV_ITEMS: AdminNavItem[] = [
   { path: '/admin/roles', label: 'Roles & Permissions', Icon: KeyRound, permission: 'roles.manage' },
   { path: '/admin/audit-logs', label: 'Audit Logs', Icon: Activity, permission: 'audit_logs.view' },
   { path: '/admin/settings', label: 'System & Telegram', Icon: Settings, permission: 'system.configure' },
+  {
+    path: '/admin/developer-config',
+    label: 'Developer Config',
+    Icon: SlidersHorizontal,
+    developerOnly: true,
+  },
 ];
 
 const SIDEBAR_STORAGE_KEY = 'npost_admin_sidebar_collapsed';
@@ -72,11 +80,12 @@ export function AdminShell({
     }
   }, [sidebarCollapsed]);
 
-  const canAccess = (perm?: PermissionKey) => {
+  const canAccess = (item: AdminNavItem) => {
     if (!currentUser) return false;
+    if (item.developerOnly) return currentUser.role === 'DEVELOPER';
     if (currentUser.role === 'DEVELOPER') return true;
-    if (!perm) return currentUser.role !== 'USER';
-    return permissions.includes(perm);
+    if (!item.permission) return currentUser.role !== 'USER';
+    return permissions.includes(item.permission);
   };
 
   if (!currentUser || currentUser.role === 'USER') {
@@ -100,7 +109,7 @@ export function AdminShell({
     );
   }
 
-  const visibleItems = ADMIN_NAV_ITEMS.filter((item) => canAccess(item.permission));
+  const visibleItems = ADMIN_NAV_ITEMS.filter((item) => canAccess(item));
 
   return (
     <div className="min-h-dvh bg-[#09080F] text-white flex overflow-x-clip">

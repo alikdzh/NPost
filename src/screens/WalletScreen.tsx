@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ArrowDownLeft, ArrowUpRight, Coins, Flame, Gift, Plus, Sparkles } from 'lucide-react';
+import { ArrowDownLeft, ArrowUpRight, Coins, Flame, Gift, Plus, Snowflake, Sparkles } from 'lucide-react';
 import type { WalletSummaryDTO } from '../shared/types';
 import { apiFetch, getTelegramWebApp } from '../lib/api';
 import { useNPostStore } from '../stores/useNPostStore';
@@ -94,24 +94,37 @@ export function WalletScreen() {
             </div>
           </div>
 
-          {/* Earned / Spent */}
-          <div className="grid grid-cols-2 gap-3">
-            <div className="npost-card rounded-2xl p-4">
+          {/* Earned / Spent / Freezes */}
+          <div className="grid grid-cols-3 gap-2.5">
+            <div className="npost-card rounded-2xl p-3.5">
               <p className="text-[10px] font-semibold tracking-wider uppercase text-[#706B80]">
                 Total Earned
               </p>
-              <p className="font-display text-xl font-bold text-white mt-1 tabular-nums">
+              <p className="font-display text-lg font-bold text-white mt-1 tabular-nums">
                 {wallet.totalEarned.toLocaleString()}
               </p>
             </div>
-            <div className="npost-card rounded-2xl p-4">
+            <div className="npost-card rounded-2xl p-3.5">
               <p className="text-[10px] font-semibold tracking-wider uppercase text-[#706B80]">
                 Total Spent
               </p>
-              <p className="font-display text-xl font-bold text-white mt-1 tabular-nums">
+              <p className="font-display text-lg font-bold text-white mt-1 tabular-nums">
                 {wallet.totalSpent.toLocaleString()}
               </p>
             </div>
+            <button
+              type="button"
+              onClick={() => navigate('/shop')}
+              className="npost-card rounded-2xl p-3.5 text-left hover:border-sky-400/40 transition-colors"
+            >
+              <p className="text-[10px] font-semibold tracking-wider uppercase text-sky-300">
+                Freezes
+              </p>
+              <p className="font-display text-lg font-bold text-white mt-1 tabular-nums flex items-center gap-1.5">
+                <Snowflake className="w-4 h-4 text-sky-300" />
+                <span>{wallet.streakFreezeCount ?? 0}</span>
+              </p>
+            </button>
           </div>
 
           {/* Rewards & Activity Ledger */}
@@ -134,6 +147,8 @@ export function WalletScreen() {
                       >
                         {tx.type === 'DAILY_CHECKIN' ? (
                           <Flame className="w-4 h-4" />
+                        ) : tx.type === 'SHOP_PURCHASE' || tx.type === 'STREAK_FREEZE' ? (
+                          <Snowflake className="w-4 h-4 text-sky-300" />
                         ) : positive ? (
                           <ArrowDownLeft className="w-4 h-4" />
                         ) : (
