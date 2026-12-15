@@ -12,6 +12,7 @@ import {
 } from './rbac';
 import { signSessionToken, verifySessionToken, verifyTelegramInitData } from './telegramAuth';
 import {
+  computeAdminStreakSync,
   evaluateGroupCheckIn,
   evaluatePairCheckIn,
   getLocalDayKey,
@@ -426,5 +427,54 @@ test('Telegram bot command parser supports @botname mentions, arguments, and def
     assert.ok(commandNames.includes(required as typeof commandNames[number]));
   }
 });
+
+test('computeAdminStreakSync sets lastCompletedDay cleanly and preserves user longest streaks', () => {
+  // When markCompletedToday is false, lastCompletedDay becomes yesterday so today's check-in advances +1
+  const pendingToday = computeAdminStreakSync({
+    requestedCurrentDays: 120,
+    existingLongestDays: 80,
+    markCompletedToday: false,
+    todayDayKey: '2026-12-15',
+    userACurrentStreak: 5,
+    userALongestStreak: 20,
+    userBCurrentStreak: 150,
+    userBLongestStreak: 200,
+  });
+  assert.equal(pendingToday.currentDays, 120);
+  assert.equal(pendingToday.longestDays, 120);
+  assert.equal(pendingToday.lastCompletedDay, '2026-12-14');
+  assert.equal(pendingToday.userANextCurrent, 120);
+  assert.equal(pendingToday.userANextLongest, 120);
+  assert.equal(pendingToday.userBNextCurrent, 150);
+  assert.equal(pendingToday.userBNextLongest, 200);
+
+  // Verify evaluatePairCheckIn after admin set advances 120 -> 121
+  const nextCheckin = evaluatePairCheckIn({
+    currentDays: pendingToday.currentDays,
+    longestDays: pendingToday.longestDays,
+    lastCompletedDayKey: pendingToday.lastCompletedDay,
+    todayDayKey: '2026-12-15',
+    userACheckedToday: false,
+    userBCheckedToday: true,
+    actorIsA: true,
+  });
+  assert.equal(nextCheckin.streakAdvanced, true);
+  assert.equal(nextCheckin.newCurrentDays, 121);
+
+  // When markCompletedToday is true, lastCompletedDay equals todayDayKey
+  const doneToday = computeAdminStreakSync({
+    requestedCurrentDays: 45,
+    requestedLongestDays: 90,
+    markCompletedToday: true,
+    todayDayKey: '2026-12-15',
+    userACurrentStreak: 0,
+    userALongestStreak: 0,
+    userBCurrentStreak: 10,
+    userBLongestStreak: 10,
+  });
+  assert.equal(doneToday.longestDays, 90);
+  assert.equal(doneToday.lastCompletedDay, '2026-12-15');
+});
+
 
 

@@ -8,6 +8,7 @@ import {
 } from '../db/database';
 import { escapeMongoRegex } from '../db/config';
 import { canAssignRole, DEFAULT_ROLE_PERMISSIONS } from '../core/rbac';
+import { computeAdminStreakSync, getLocalDayKey } from '../core/streakRules';
 import {
   asyncHandler,
   requireAuth,
@@ -491,35 +492,51 @@ router.get(
       db.group_members.find().toArray(),
     ]);
 
-    const userMap = new Map(users.map((u) => [u._id, u.username]));
+    const userObjMap = new Map(users.map((u) => [u._id, u]));
     const memberCountMap = new Map<string, number>();
     for (const m of members) {
       memberCountMap.set(m.groupId, (memberCountMap.get(m.groupId) ?? 0) + 1);
     }
 
     res.json({
-      friends: friendDocs.map((fs) => ({
-        id: fs._id,
-        user_a_id: fs.userAId,
-        user_b_id: fs.userBId,
-        current_days: fs.currentDays,
-        longest_days: fs.longestDays,
-        last_completed_day: fs.lastCompletedDay,
-        status: fs.status,
-        userA: userMap.get(fs.userAId) ?? fs.userAId,
-        userB: userMap.get(fs.userBId) ?? fs.userBId,
-      })),
-      couples: coupleDocs.map((cs) => ({
-        id: cs._id,
-        user_a_id: cs.userAId,
-        user_b_id: cs.userBId,
-        current_days: cs.currentDays,
-        longest_days: cs.longestDays,
-        last_completed_day: cs.lastCompletedDay,
-        status: cs.status,
-        userA: userMap.get(cs.userAId) ?? cs.userAId,
-        userB: userMap.get(cs.userBId) ?? cs.userBId,
-      })),
+      friends: friendDocs.map((fs) => {
+        const ua = userObjMap.get(fs.userAId);
+        const ub = userObjMap.get(fs.userBId);
+        return {
+          id: fs._id,
+          user_a_id: fs.userAId,
+          user_b_id: fs.userBId,
+          current_days: fs.currentDays,
+          longest_days: fs.longestDays,
+          last_completed_day: fs.lastCompletedDay,
+          status: fs.status,
+          userA: ua?.username ?? fs.userAId,
+          userB: ub?.username ?? fs.userBId,
+          userADisplayName: ua?.displayName ?? fs.userAId,
+          userBDisplayName: ub?.displayName ?? fs.userBId,
+          userATelegramId: ua?.telegramId ?? '',
+          userBTelegramId: ub?.telegramId ?? '',
+        };
+      }),
+      couples: coupleDocs.map((cs) => {
+        const ua = userObjMap.get(cs.userAId);
+        const ub = userObjMap.get(cs.userBId);
+        return {
+          id: cs._id,
+          user_a_id: cs.userAId,
+          user_b_id: cs.userBId,
+          current_days: cs.currentDays,
+          longest_days: cs.longestDays,
+          last_completed_day: cs.lastCompletedDay,
+          status: cs.status,
+          userA: ua?.username ?? cs.userAId,
+          userB: ub?.username ?? cs.userBId,
+          userADisplayName: ua?.displayName ?? cs.userAId,
+          userBDisplayName: ub?.displayName ?? cs.userBId,
+          userATelegramId: ua?.telegramId ?? '',
+          userBTelegramId: ub?.telegramId ?? '',
+        };
+      }),
       groups: groupDocs.map((gs) => ({
         id: gs._id,
         name: gs.name,
@@ -530,15 +547,265 @@ router.get(
         current_days: gs.currentDays,
         longest_days: gs.longestDays,
         status: gs.status,
-        ownerUsername: userMap.get(gs.ownerId) ?? gs.ownerId,
+        ownerUsername: userObjMap.get(gs.ownerId)?.username ?? gs.ownerId,
         memberCount: memberCountMap.get(gs._id) ?? 0,
       })),
     });
   })
 );
 
+const setPairStreakSchema = z.object({
+  streakType: z.enum(['FRIEND', 'COUPLE']),
+  userAIdentifier: z.string().trim().min(1, 'User 1 is required.'),
+  userBIdentifier: z.string().trim().min(1, 'User 2 is required.'),
+  currentDays: z.number().int().min(1).max(10000),
+  longestDays: z.number().int().min(1).max(10000).optional(),
+  status: z.enum(['ACTIVE', 'FROZEN', 'PENDING', 'BROKEN']).optional().default('ACTIVE'),
+  markCompletedToday: z.boolean().optional().default(false),
+  reason: z.string().trim().min(3).max(200),
+});
+
+async function resolveUserByIdentifier(identifier: string) {
+  const db = await getCollections();
+  const raw = identifier.trim();
+  const normalizedHandle = raw.replace(/^@+/, '').toLowerCase();
+  return db.users.findOne({
+    $or: [{ _id: raw }, { username: normalizedHandle }, { telegramId: raw }],
+  });
+}
+
+router.post(
+  '/streaks/pair',
+  requirePermission('streaks.manage'),
+  asyncHandler(async (req, res) => {
+    const parsed = setPairStreakSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid streak payload.' });
+      return;
+    }
+
+    const [userA, userB] = await Promise.all([
+      resolveUserByIdentifier(parsed.data.userAIdentifier),
+      resolveUserByIdentifier(parsed.data.userBIdentifier),
+    ]);
+
+    if (!userA) {
+      res.status(404).json({ error: `User "${parsed.data.userAIdentifier}" not found.` });
+      return;
+    }
+    if (!userB) {
+      res.status(404).json({ error: `User "${parsed.data.userBIdentifier}" not found.` });
+      return;
+    }
+    if (userA._id === userB._id) {
+      res.status(400).json({ error: 'User 1 and User 2 must be different accounts.' });
+      return;
+    }
+
+    const db = await getCollections();
+    const { streakType, markCompletedToday, reason } = parsed.data;
+    const todayDayKey = getLocalDayKey(new Date(), req.auth!.timezone || 'UTC');
+    const nowIso = new Date().toISOString();
+
+    const pairQuery = {
+      $or: [
+        { userAId: userA._id, userBId: userB._id },
+        { userAId: userB._id, userBId: userA._id },
+      ],
+    };
+
+    const existingFriend = streakType === 'FRIEND' ? await db.friend_streaks.findOne(pairQuery) : null;
+    const existingCouple = streakType === 'COUPLE' ? await db.couple_streaks.findOne(pairQuery) : null;
+    const existing = existingFriend ?? existingCouple;
+
+    const sync = computeAdminStreakSync({
+      requestedCurrentDays: parsed.data.currentDays,
+      requestedLongestDays: parsed.data.longestDays,
+      existingLongestDays: existing?.longestDays,
+      markCompletedToday,
+      todayDayKey,
+      userACurrentStreak: userA.currentStreakDays,
+      userALongestStreak: userA.longestStreakDays,
+      userBCurrentStreak: userB.currentStreakDays,
+      userBLongestStreak: userB.longestStreakDays,
+    });
+
+    let streakId = existing?._id ?? '';
+    if (streakType === 'FRIEND') {
+      const friendStatus: 'ACTIVE' | 'FROZEN' | 'BROKEN' =
+        parsed.data.status === 'FROZEN' || parsed.data.status === 'BROKEN'
+          ? parsed.data.status
+          : 'ACTIVE';
+      if (existingFriend) {
+        await db.friend_streaks.updateOne(
+          { _id: existingFriend._id },
+          {
+            $set: {
+              currentDays: sync.currentDays,
+              longestDays: sync.longestDays,
+              lastCompletedDay: sync.lastCompletedDay,
+              status: friendStatus,
+            },
+          }
+        );
+      } else {
+        streakId = `fs_${crypto.randomUUID().slice(0, 8)}`;
+        await db.friend_streaks.insertOne({
+          _id: streakId,
+          userAId: userA._id,
+          userBId: userB._id,
+          currentDays: sync.currentDays,
+          longestDays: sync.longestDays,
+          lastCompletedDay: sync.lastCompletedDay,
+          status: friendStatus,
+          createdAt: nowIso,
+        });
+      }
+    } else {
+      const coupleStatus: 'ACTIVE' | 'PENDING' | 'BROKEN' =
+        parsed.data.status === 'PENDING' || parsed.data.status === 'BROKEN'
+          ? parsed.data.status
+          : 'ACTIVE';
+      if (existingCouple) {
+        await db.couple_streaks.updateOne(
+          { _id: existingCouple._id },
+          {
+            $set: {
+              currentDays: sync.currentDays,
+              longestDays: sync.longestDays,
+              lastCompletedDay: sync.lastCompletedDay,
+              status: coupleStatus,
+            },
+          }
+        );
+      } else {
+        streakId = `cs_${crypto.randomUUID().slice(0, 8)}`;
+        await db.couple_streaks.insertOne({
+          _id: streakId,
+          userAId: userA._id,
+          userBId: userB._id,
+          currentDays: sync.currentDays,
+          longestDays: sync.longestDays,
+          lastCompletedDay: sync.lastCompletedDay,
+          status: coupleStatus,
+          createdAt: nowIso,
+        });
+      }
+    }
+
+    if (markCompletedToday) {
+      for (const uid of [userA._id, userB._id]) {
+        const checkinId = `${streakType}__${streakId}__${uid}__${todayDayKey}`;
+        await db.streak_checkins.updateOne(
+          { _id: checkinId },
+          {
+            $setOnInsert: {
+              _id: checkinId,
+              streakType,
+              streakId,
+              userId: uid,
+              dayKey: todayDayKey,
+              createdAt: nowIso,
+            },
+          },
+          { upsert: true }
+        );
+      }
+    } else {
+      await db.streak_checkins.deleteMany({
+        streakType,
+        streakId,
+        dayKey: todayDayKey,
+      });
+    }
+
+    await Promise.all([
+      db.users.updateOne(
+        { _id: userA._id },
+        {
+          $set: {
+            currentStreakDays: sync.userANextCurrent,
+            longestStreakDays: sync.userANextLongest,
+          },
+          $max: { totalStreakDays: sync.currentDays },
+        }
+      ),
+      db.users.updateOne(
+        { _id: userB._id },
+        {
+          $set: {
+            currentStreakDays: sync.userBNextCurrent,
+            longestStreakDays: sync.userBNextLongest,
+          },
+          $max: { totalStreakDays: sync.currentDays },
+        }
+      ),
+      recordAudit({
+        actorId: req.auth!.userId,
+        actorRole: req.auth!.role,
+        action: existing ? 'ADMIN_STREAK_UPDATED' : 'ADMIN_STREAK_CREATED',
+        targetEntity: `${streakType}_STREAK`,
+        targetId: streakId,
+        previousState: existing
+          ? { currentDays: existing.currentDays, longestDays: existing.longestDays, status: existing.status }
+          : null,
+        newState: {
+          userA: userA.username,
+          userB: userB.username,
+          currentDays: sync.currentDays,
+          longestDays: sync.longestDays,
+          markCompletedToday,
+        },
+        reason,
+        ip: req.ip,
+      }),
+    ]);
+
+    const targetRoute =
+      streakType === 'COUPLE' ? `/streak/couple/${streakId}` : `/streak/friend/${streakId}`;
+    await dispatchNotificationsBatch([
+      {
+        userId: userA._id,
+        category: 'STREAK',
+        type: 'STREAK_ADMIN_SET',
+        actorId: req.auth!.userId,
+        title: `${streakType === 'COUPLE' ? 'Couple' : 'Friend'} Streak with @${userB.username} set to ${sync.currentDays} days`,
+        body: reason,
+        targetRoute,
+        createdAt: nowIso,
+      },
+      {
+        userId: userB._id,
+        category: 'STREAK',
+        type: 'STREAK_ADMIN_SET',
+        actorId: req.auth!.userId,
+        title: `${streakType === 'COUPLE' ? 'Couple' : 'Friend'} Streak with @${userA.username} set to ${sync.currentDays} days`,
+        body: reason,
+        targetRoute,
+        createdAt: nowIso,
+      },
+    ]);
+
+    realtimeHub.broadcast({
+      type: 'STREAK_UPDATED',
+      payload: { type: streakType, streakId, newDays: sync.currentDays },
+    });
+
+    res.status(existing ? 200 : 201).json({
+      ok: true,
+      created: !existing,
+      streakId,
+      streakType,
+      currentDays: sync.currentDays,
+      longestDays: sync.longestDays,
+    });
+  })
+);
+
 const streakAdjustSchema = z.object({
-  currentDays: z.number().int().min(0).max(5000),
+  currentDays: z.number().int().min(0).max(10000),
+  longestDays: z.number().int().min(0).max(10000).optional(),
+  status: z.enum(['ACTIVE', 'FROZEN', 'PENDING', 'BROKEN', 'SUSPENDED']).optional(),
   reason: z.string().trim().min(3).max(200),
 });
 
@@ -574,13 +841,20 @@ router.patch(
       return;
     }
 
-    await col.updateOne(
-      { _id: id },
-      {
-        $set: { currentDays: parsed.data.currentDays },
-        $max: { longestDays: parsed.data.currentDays },
-      }
+    const nextLongest = Math.max(
+      parsed.data.currentDays,
+      row.longestDays,
+      parsed.data.longestDays ?? 0
     );
+    const setFields: Record<string, unknown> = {
+      currentDays: parsed.data.currentDays,
+      longestDays: nextLongest,
+    };
+    if (parsed.data.status) {
+      setFields.status = parsed.data.status;
+    }
+
+    await col.updateOne({ _id: id }, { $set: setFields });
 
     await recordAudit({
       actorId: req.auth!.userId,
@@ -588,10 +862,15 @@ router.patch(
       action: 'STREAK_MANUAL_CORRECTION',
       targetEntity: `${type}_STREAK`,
       targetId: id,
-      previousState: { currentDays: row.currentDays },
-      newState: { currentDays: parsed.data.currentDays },
+      previousState: { currentDays: row.currentDays, longestDays: row.longestDays, status: row.status },
+      newState: { currentDays: parsed.data.currentDays, longestDays: nextLongest, status: parsed.data.status ?? row.status },
       reason: parsed.data.reason,
       ip: req.ip,
+    });
+
+    realtimeHub.broadcast({
+      type: 'STREAK_UPDATED',
+      payload: { type, streakId: id, newDays: parsed.data.currentDays },
     });
 
     res.json({ ok: true });

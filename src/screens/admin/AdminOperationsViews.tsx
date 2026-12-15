@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Coins, EyeOff, X } from 'lucide-react';
+import { Check, Coins, EyeOff, Flame, Pencil, Search, X } from 'lucide-react';
 import { apiFetch } from '../../lib/api';
 import { useNPostStore } from '../../stores/useNPostStore';
 import { RoleBadge } from '../../components/badges/RoleBadge';
@@ -496,33 +496,261 @@ export function AdminModerationView({ tab = 'posts' }: { tab?: 'posts' | 'report
   );
 }
 
+interface AdminStreakPairRow {
+  id: string;
+  userA: string;
+  userB: string;
+  userADisplayName?: string;
+  userBDisplayName?: string;
+  userATelegramId?: string;
+  userBTelegramId?: string;
+  current_days: number;
+  longest_days?: number;
+  status?: string;
+}
+
+interface AdminStreakGroupRow {
+  id: string;
+  name: string;
+  ownerUsername: string;
+  current_days: number;
+  longest_days?: number;
+  status: string;
+}
+
 export function AdminStreaksView() {
   const { showToast } = useNPostStore();
   const [data, setData] = useState<{
-    friends: { id: string; userA: string; userB: string; current_days: number }[];
-    couples: { id: string; userA: string; userB: string; current_days: number }[];
-    groups: { id: string; name: string; ownerUsername: string; current_days: number; status: string }[];
+    friends: AdminStreakPairRow[];
+    couples: AdminStreakPairRow[];
+    groups: AdminStreakGroupRow[];
   } | null>(null);
+  const [allUsers, setAllUsers] = useState<AdminUserRow[]>([]);
+
+  // Create / override pair streak form state
+  const [streakType, setStreakType] = useState<'FRIEND' | 'COUPLE'>('FRIEND');
+  const [userAInput, setUserAInput] = useState('');
+  const [userBInput, setUserBInput] = useState('');
+  const [userAFocused, setUserAFocused] = useState(false);
+  const [userBFocused, setUserBFocused] = useState(false);
+  const [daysInput, setDaysInput] = useState<number>(30);
+  const [longestDaysInput, setLongestDaysInput] = useState<string>('');
+  const [pairStatus, setPairStatus] = useState<'ACTIVE' | 'FROZEN' | 'PENDING' | 'BROKEN'>('ACTIVE');
+  const [markCompletedToday, setMarkCompletedToday] = useState(false);
+  const [pairReason, setPairReason] = useState('Admin streak setup / restoration');
+  const [submittingPair, setSubmittingPair] = useState(false);
+
+  // Inline edit state for existing rows
+  const [editingRow, setEditingRow] = useState<{
+    type: 'FRIEND' | 'COUPLE' | 'GROUP';
+    id: string;
+    days: number;
+    reason: string;
+  } | null>(null);
+  const [savingEdit, setSavingEdit] = useState(false);
 
   const load = useCallback(async () => {
-    const res = await apiFetch<typeof data>('/api/v1/admin/streaks');
-    setData(res);
+    const [streaksRes, usersRes] = await Promise.all([
+      apiFetch<typeof data>('/api/v1/admin/streaks'),
+      apiFetch<{ users: AdminUserRow[] }>('/api/v1/admin/users?q=').catch(() => ({ users: [] })),
+    ]);
+    setData(streaksRes);
+    setAllUsers(Array.isArray(usersRes.users) ? usersRes.users : []);
   }, []);
 
   useEffect(() => {
     load();
   }, [load]);
 
-  const adjust = async (type: 'FRIEND' | 'COUPLE' | 'GROUP', id: string, currentDays: number) => {
+  const filterUserSuggestions = (raw: string, excludeRaw: string) => {
+    const q = raw.trim().replace(/^@+/, '').toLowerCase();
+    const excludeClean = excludeRaw.trim().replace(/^@+/, '').toLowerCase();
+    return allUsers
+      .filter((u) => {
+        if (
+          excludeClean &&
+          (u.username.toLowerCase() === excludeClean ||
+            u.telegramId === excludeRaw.trim() ||
+            u.id === excludeRaw.trim())
+        ) {
+          return false;
+        }
+        if (!q) return true;
+        return (
+          u.username.toLowerCase().includes(q) ||
+          u.displayName.toLowerCase().includes(q) ||
+          u.telegramId.includes(q) ||
+          u.id.toLowerCase().includes(q)
+        );
+      })
+      .slice(0, 6);
+  };
+
+  const resolveMatchedUser = (raw: string) => {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const clean = trimmed.replace(/^@+/, '').toLowerCase();
+    return (
+      allUsers.find(
+        (u) => u.id === trimmed || u.telegramId === trimmed || u.username.toLowerCase() === clean
+      ) ?? null
+    );
+  };
+
+  const matchedUserA = resolveMatchedUser(userAInput);
+  const matchedUserB = resolveMatchedUser(userBInput);
+
+  const handleSetPairStreak = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (submittingPair) return;
+    if (!userAInput.trim() || !userBInput.trim()) {
+      showToast('Please select or enter both User 1 and User 2.', 'error');
+      return;
+    }
+    if (!Number.isInteger(daysInput) || daysInput < 1) {
+      showToast('Streak count must be at least 1 day.', 'error');
+      return;
+    }
+
+    setSubmittingPair(true);
+    try {
+      const parsedLongest = longestDaysInput.trim() ? Number(longestDaysInput.trim()) : undefined;
+      const res = await apiFetch<{
+        ok: boolean;
+        created: boolean;
+        currentDays: number;
+      }>('/api/v1/admin/streaks/pair', {
+        method: 'POST',
+        body: JSON.stringify({
+          streakType,
+          userAIdentifier: userAInput.trim(),
+          userBIdentifier: userBInput.trim(),
+          currentDays: daysInput,
+          longestDays:
+            parsedLongest && Number.isFinite(parsedLongest) ? parsedLongest : undefined,
+          status: pairStatus,
+          markCompletedToday,
+          reason: pairReason.trim() || 'Admin streak setup / restoration',
+        }),
+      });
+      showToast(
+        res.created
+          ? `Created ${streakType.toLowerCase()} streak (${res.currentDays} days).`
+          : `Updated ${streakType.toLowerCase()} streak to ${res.currentDays} days.`,
+        'success'
+      );
+      setUserAInput('');
+      setUserBInput('');
+      setLongestDaysInput('');
+      await load();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to set streak.', 'error');
+    } finally {
+      setSubmittingPair(false);
+    }
+  };
+
+  const adjust = async (
+    type: 'FRIEND' | 'COUPLE' | 'GROUP',
+    id: string,
+    currentDays: number,
+    reason = 'Authorized streak restoration / correction'
+  ) => {
     await apiFetch(`/api/v1/admin/streaks/${type}/${id}/adjust`, {
       method: 'PATCH',
       body: JSON.stringify({
         currentDays,
-        reason: 'Authorized streak restoration / correction',
+        reason,
       }),
     });
     showToast('Streak updated with audit record.', 'success');
     await load();
+  };
+
+  const handleSaveInlineEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingRow || savingEdit) return;
+    setSavingEdit(true);
+    try {
+      await adjust(
+        editingRow.type,
+        editingRow.id,
+        editingRow.days,
+        editingRow.reason.trim() || 'Authorized streak count adjustment'
+      );
+      setEditingRow(null);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to update streak.', 'error');
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const renderEditRowControls = (
+    type: 'FRIEND' | 'COUPLE' | 'GROUP',
+    id: string,
+    currentDays: number
+  ) => {
+    const isEditing = editingRow?.type === type && editingRow?.id === id;
+    if (isEditing && editingRow) {
+      return (
+        <form onSubmit={handleSaveInlineEdit} className="flex flex-wrap items-center gap-2">
+          <input
+            type="number"
+            min={0}
+            max={10000}
+            aria-label="Edit streak days"
+            value={editingRow.days}
+            onChange={(e) =>
+              setEditingRow((prev) => (prev ? { ...prev, days: Number(e.target.value) } : null))
+            }
+            className="w-24 bg-[#181525] border border-[#B14AFF]/50 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono-num"
+          />
+          <button
+            type="submit"
+            disabled={savingEdit}
+            className="px-2.5 py-1.5 rounded-lg npost-gradient text-xs font-semibold text-white inline-flex items-center gap-1"
+          >
+            <Check className="w-3.5 h-3.5" />
+            <span>{savingEdit ? 'Saving...' : 'Save'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setEditingRow(null)}
+            className="px-2.5 py-1.5 rounded-lg bg-[#181525] border border-white/10 text-xs text-[#A5A0B5]"
+          >
+            Cancel
+          </button>
+        </form>
+      );
+    }
+
+    return (
+      <div className="flex items-center gap-2 shrink-0">
+        <button
+          type="button"
+          onClick={() =>
+            setEditingRow({
+              type,
+              id,
+              days: currentDays,
+              reason: 'Authorized streak count adjustment',
+            })
+          }
+          className="px-2.5 py-1.5 rounded-lg bg-[#181525] border border-white/10 hover:border-[#B14AFF]/40 text-white inline-flex items-center gap-1"
+        >
+          <Pencil className="w-3 h-3 text-[#B14AFF]" />
+          <span>Edit Days</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => adjust(type, id, currentDays + 1)}
+          className="px-2.5 py-1.5 rounded-lg bg-[#211B32] border border-white/10 text-white"
+        >
+          +1 Day
+        </button>
+      </div>
+    );
   };
 
   return (
@@ -531,6 +759,301 @@ export function AdminStreaksView() {
         <p className="text-sm text-[#A5A0B5]">Loading streaks...</p>
       ) : (
         <div className="space-y-6">
+          {/* Set / Create Pair Streak Card */}
+          <form onSubmit={handleSetPairStreak} className="npost-card rounded-2xl p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-sm font-semibold text-white flex items-center gap-2">
+                  <Flame className="w-4 h-4 text-[#B14AFF]" />
+                  <span>Set / Create Streak Antar User</span>
+                </h2>
+                <p className="text-xs text-[#706B80] mt-0.5">
+                  Create a new Friend or Couple streak between two users or overwrite an existing
+                  pair’s streak count.
+                </p>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#12101C] border border-white/[0.08]">
+                {(['FRIEND', 'COUPLE'] as const).map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    aria-pressed={streakType === t}
+                    onClick={() => {
+                      setStreakType(t);
+                      setPairStatus('ACTIVE');
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                      streakType === t
+                        ? 'npost-gradient text-white'
+                        : 'text-[#A5A0B5] hover:text-white'
+                    }`}
+                  >
+                    {t === 'FRIEND' ? 'Friend Streak' : 'Couple Streak'}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid md:grid-cols-2 gap-4">
+              {/* User 1 picker */}
+              <div className="relative space-y-1.5">
+                <label
+                  htmlFor="admin-streak-user-a"
+                  className="block text-[11px] font-semibold tracking-wider uppercase text-[#706B80]"
+                >
+                  User 1 (@username, Telegram ID, or Name)
+                </label>
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-[#706B80] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="admin-streak-user-a"
+                    type="text"
+                    value={userAInput}
+                    onFocus={() => setUserAFocused(true)}
+                    onBlur={() => window.setTimeout(() => setUserAFocused(false), 150)}
+                    onChange={(e) => setUserAInput(e.target.value)}
+                    placeholder="e.g. @username or Telegram ID"
+                    required
+                    className="w-full bg-[#181525] border border-white/10 rounded-xl pl-8 pr-8 py-2.5 text-xs text-white placeholder-[#706B80] focus:outline-none focus:border-[#B14AFF]"
+                  />
+                  {userAInput && (
+                    <button
+                      type="button"
+                      aria-label="Clear User 1"
+                      onClick={() => setUserAInput('')}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#706B80] hover:text-white"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+                {matchedUserA && (
+                  <p className="text-[11px] text-emerald-300 font-mono-num">
+                    Selected: {matchedUserA.displayName} (@{matchedUserA.username} · TG{' '}
+                    {matchedUserA.telegramId})
+                  </p>
+                )}
+                {userAFocused && filterUserSuggestions(userAInput, userBInput).length > 0 && (
+                  <div className="absolute left-0 right-0 z-30 mt-1 rounded-xl bg-[#161224] border border-white/15 shadow-2xl max-h-48 overflow-y-auto divide-y divide-white/[0.06]">
+                    {filterUserSuggestions(userAInput, userBInput).map((u) => (
+                      <button
+                        key={u.id}
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          setUserAInput(u.username);
+                          setUserAFocused(false);
+                        }}
+                        className="w-full px-3 py-2 text-left hover:bg-[#211B32] flex items-center justify-between gap-2 text-xs"
+                      >
+                        <span className="text-white font-medium truncate">
+                          {u.displayName}{' '}
+                          <span className="text-[#A5A0B5]">@{u.username}</span>
+                        </span>
+                        <span className="text-[11px] text-[#706B80] font-mono-num shrink-0">
+                          ID: {u.telegramId}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* User 2 picker */}
+              <div className="relative space-y-1.5">
+                <label
+                  htmlFor="admin-streak-user-b"
+                  className="block text-[11px] font-semibold tracking-wider uppercase text-[#706B80]"
+                >
+                  User 2 (@username, Telegram ID, or Name)
+                </label>
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-[#706B80] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="admin-streak-user-b"
+                    type="text"
+                    value={userBInput}
+                    onFocus={() => setUserBFocused(true)}
+                    onBlur={() => window.setTimeout(() => setUserBFocused(false), 150)}
+                    onChange={(e) => setUserBInput(e.target.value)}
+                    placeholder="e.g. @partner or Telegram ID"
+                    required
+                    className="w-full bg-[#181525] border border-white/10 rounded-xl pl-8 pr-8 py-2.5 text-xs text-white placeholder-[#706B80] focus:outline-none focus:border-[#B14AFF]"
+                  />
+                  {userBInput && (
+                    <button
+                      type="button"
+                      aria-label="Clear User 2"
+                      onClick={() => setUserBInput('')}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#706B80] hover:text-white"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+                {matchedUserB && (
+                  <p className="text-[11px] text-emerald-300 font-mono-num">
+                    Selected: {matchedUserB.displayName} (@{matchedUserB.username} · TG{' '}
+                    {matchedUserB.telegramId})
+                  </p>
+                )}
+                {userBFocused && filterUserSuggestions(userBInput, userAInput).length > 0 && (
+                  <div className="absolute left-0 right-0 z-30 mt-1 rounded-xl bg-[#161224] border border-white/15 shadow-2xl max-h-48 overflow-y-auto divide-y divide-white/[0.06]">
+                    {filterUserSuggestions(userBInput, userAInput).map((u) => (
+                      <button
+                        key={u.id}
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          setUserBInput(u.username);
+                          setUserBFocused(false);
+                        }}
+                        className="w-full px-3 py-2 text-left hover:bg-[#211B32] flex items-center justify-between gap-2 text-xs"
+                      >
+                        <span className="text-white font-medium truncate">
+                          {u.displayName}{' '}
+                          <span className="text-[#A5A0B5]">@{u.username}</span>
+                        </span>
+                        <span className="text-[11px] text-[#706B80] font-mono-num shrink-0">
+                          ID: {u.telegramId}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="grid sm:grid-cols-3 gap-3 items-end">
+              <div>
+                <label
+                  htmlFor="admin-streak-days"
+                  className="block text-[11px] font-semibold tracking-wider uppercase text-[#706B80] mb-1.5"
+                >
+                  Streak Count (Days)
+                </label>
+                <input
+                  id="admin-streak-days"
+                  type="number"
+                  min={1}
+                  max={10000}
+                  required
+                  value={daysInput}
+                  onChange={(e) => setDaysInput(Number(e.target.value))}
+                  className="w-full bg-[#181525] border border-white/10 rounded-xl px-3.5 py-2.5 text-sm text-white font-mono-num"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="admin-streak-longest"
+                  className="block text-[11px] font-semibold tracking-wider uppercase text-[#706B80] mb-1.5"
+                >
+                  Longest Streak (Optional)
+                </label>
+                <input
+                  id="admin-streak-longest"
+                  type="number"
+                  min={1}
+                  max={10000}
+                  placeholder={String(Math.max(1, daysInput || 1))}
+                  value={longestDaysInput}
+                  onChange={(e) => setLongestDaysInput(e.target.value)}
+                  className="w-full bg-[#181525] border border-white/10 rounded-xl px-3.5 py-2.5 text-sm text-white font-mono-num placeholder:text-[#706B80]"
+                />
+              </div>
+
+              <div>
+                <span className="block text-[11px] font-semibold tracking-wider uppercase text-[#706B80] mb-1.5">
+                  Streak Status
+                </span>
+                <NPostSelect
+                  ariaLabel="Pair streak status"
+                  value={pairStatus}
+                  onChange={(val) =>
+                    setPairStatus(val as 'ACTIVE' | 'FROZEN' | 'PENDING' | 'BROKEN')
+                  }
+                  className="w-full"
+                  buttonClassName="w-full"
+                  align="left"
+                  options={
+                    streakType === 'FRIEND'
+                      ? [
+                          { value: 'ACTIVE', label: 'ACTIVE' },
+                          { value: 'FROZEN', label: 'FROZEN' },
+                          { value: 'BROKEN', label: 'BROKEN' },
+                        ]
+                      : [
+                          { value: 'ACTIVE', label: 'ACTIVE' },
+                          { value: 'PENDING', label: 'PENDING' },
+                          { value: 'BROKEN', label: 'BROKEN' },
+                        ]
+                  }
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[11px] text-[#706B80]">Quick days:</span>
+              {[7, 30, 60, 100, 365].map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => setDaysInput(preset)}
+                  className={`px-2.5 py-1 rounded-lg text-xs font-mono-num border transition-colors ${
+                    daysInput === preset
+                      ? 'npost-gradient text-white border-transparent'
+                      : 'bg-[#181525] border-white/10 text-[#A5A0B5] hover:text-white'
+                  }`}
+                >
+                  {preset}d
+                </button>
+              ))}
+            </div>
+
+            <div className="grid sm:grid-cols-2 gap-3 items-center">
+              <div>
+                <label
+                  htmlFor="admin-streak-reason"
+                  className="block text-[11px] font-semibold tracking-wider uppercase text-[#706B80] mb-1.5"
+                >
+                  Audit Note / Reason
+                </label>
+                <input
+                  id="admin-streak-reason"
+                  type="text"
+                  required
+                  minLength={3}
+                  value={pairReason}
+                  onChange={(e) => setPairReason(e.target.value)}
+                  className="w-full bg-[#181525] border border-white/10 rounded-xl px-3.5 py-2.5 text-xs text-white"
+                />
+              </div>
+
+              <label className="flex items-center gap-2.5 p-3 rounded-xl bg-[#12101C] border border-white/[0.06] cursor-pointer text-xs text-[#A5A0B5] sm:mt-5">
+                <input
+                  id="admin-streak-checked-today"
+                  type="checkbox"
+                  checked={markCompletedToday}
+                  onChange={(e) => setMarkCompletedToday(e.target.checked)}
+                  className="accent-[#8B35F5]"
+                />
+                <span>Mark today as already checked in (2/2 today)</span>
+              </label>
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={submittingPair}
+                className="px-5 py-2.5 rounded-xl npost-gradient disabled:opacity-50 text-xs font-semibold text-white inline-flex items-center gap-2"
+              >
+                <Flame className="w-4 h-4" />
+                <span>{submittingPair ? 'Saving Streak...' : 'Set Streak'}</span>
+              </button>
+            </div>
+          </form>
+
           <div className="npost-card rounded-2xl p-4 space-y-3">
             <h2 className="font-display text-sm font-semibold text-white">Group Streaks</h2>
             <div className="divide-y divide-white/[0.06] text-xs">
@@ -538,20 +1061,19 @@ export function AdminStreaksView() {
                 <p className="py-4 text-[#706B80]">No group streaks created yet.</p>
               ) : (
                 data.groups.map((g) => (
-                  <div key={g.id} className="py-3 flex items-center justify-between gap-3">
+                  <div
+                    key={g.id}
+                    className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
                     <div>
                       <p className="font-semibold text-white">{g.name}</p>
                       <p className="text-[#706B80]">
-                        Owner @{g.ownerUsername} · {g.current_days} days · {g.status}
+                        Owner @{g.ownerUsername} ·{' '}
+                        <span className="font-mono-num text-[#A5A0B5]">{g.current_days} days</span>{' '}
+                        · {g.status}
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => adjust('GROUP', g.id, g.current_days + 1)}
-                      className="px-3 py-1.5 rounded-lg bg-[#211B32] border border-white/10 text-white"
-                    >
-                      +1 Day Correction
-                    </button>
+                    {renderEditRowControls('GROUP', g.id, g.current_days)}
                   </div>
                 ))
               )}
@@ -568,37 +1090,39 @@ export function AdminStreaksView() {
               ) : (
                 <>
                   {data.couples.map((c) => (
-                    <div key={c.id} className="py-3 flex items-center justify-between gap-3">
+                    <div
+                      key={c.id}
+                      className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
                       <div>
                         <p className="font-semibold text-white">
                           Couple: @{c.userA} × @{c.userB}
                         </p>
-                        <p className="text-[#706B80] font-mono-num">{c.current_days} days</p>
+                        <p className="text-[#706B80] font-mono-num">
+                          {c.current_days} days
+                          {c.longest_days ? ` (best ${c.longest_days}d)` : ''}
+                          {c.status ? ` · ${c.status}` : ''}
+                        </p>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => adjust('COUPLE', c.id, c.current_days + 1)}
-                        className="px-3 py-1.5 rounded-lg bg-[#211B32] border border-white/10 text-white"
-                      >
-                        +1 Day Correction
-                      </button>
+                      {renderEditRowControls('COUPLE', c.id, c.current_days)}
                     </div>
                   ))}
                   {data.friends.map((f) => (
-                    <div key={f.id} className="py-3 flex items-center justify-between gap-3">
+                    <div
+                      key={f.id}
+                      className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
                       <div>
                         <p className="font-semibold text-white">
                           Friend: @{f.userA} × @{f.userB}
                         </p>
-                        <p className="text-[#706B80] font-mono-num">{f.current_days} days</p>
+                        <p className="text-[#706B80] font-mono-num">
+                          {f.current_days} days
+                          {f.longest_days ? ` (best ${f.longest_days}d)` : ''}
+                          {f.status ? ` · ${f.status}` : ''}
+                        </p>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => adjust('FRIEND', f.id, f.current_days + 1)}
-                        className="px-3 py-1.5 rounded-lg bg-[#211B32] border border-white/10 text-white"
-                      >
-                        +1 Day Correction
-                      </button>
+                      {renderEditRowControls('FRIEND', f.id, f.current_days)}
                     </div>
                   ))}
                 </>

@@ -163,3 +163,43 @@ export function evaluateGroupCheckIn(input: GroupCheckInInput): GroupCheckInResu
     coinsAwarded: 20,
   };
 }
+
+export function computeAdminStreakSync(params: {
+  requestedCurrentDays: number;
+  requestedLongestDays?: number;
+  existingLongestDays?: number;
+  markCompletedToday: boolean;
+  todayDayKey: string;
+  userACurrentStreak: number;
+  userALongestStreak: number;
+  userBCurrentStreak: number;
+  userBLongestStreak: number;
+}): {
+  currentDays: number;
+  longestDays: number;
+  lastCompletedDay: string;
+  userANextCurrent: number;
+  userANextLongest: number;
+  userBNextCurrent: number;
+  userBNextLongest: number;
+} {
+  const currentDays = Math.max(0, Math.min(10000, Math.floor(params.requestedCurrentDays)));
+  const longestDays = Math.max(
+    currentDays,
+    params.existingLongestDays ?? 0,
+    params.requestedLongestDays ?? 0
+  );
+  const lastCompletedDay = params.markCompletedToday
+    ? params.todayDayKey
+    : getPreviousDayKey(params.todayDayKey);
+
+  return {
+    currentDays,
+    longestDays,
+    lastCompletedDay,
+    userANextCurrent: Math.max(params.userACurrentStreak, currentDays),
+    userANextLongest: Math.max(params.userALongestStreak, longestDays),
+    userBNextCurrent: Math.max(params.userBCurrentStreak, currentDays),
+    userBNextLongest: Math.max(params.userBLongestStreak, longestDays),
+  };
+}
