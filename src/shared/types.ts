@@ -102,6 +102,8 @@ export interface PostDTO {
     author: PublicUserSummary;
     content: string;
     hashtags: string[];
+    repostsCount?: number;
+    likesCount?: number;
     createdAt: string;
   } | null;
   moderationStatus: 'VISIBLE' | 'HIDDEN' | 'REMOVED';

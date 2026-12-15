@@ -52,6 +52,13 @@ import {
   sendTelegramBotMessage,
 } from './notifications';
 import { BOT_COMMAND_DEFINITIONS, parseTelegramCommand } from './telegramBot';
+import {
+  buildPostPngFilename,
+  formatCardExportTimestamp,
+  formatRelativeShortTime,
+  partitionCardMedia,
+  wrapTextLines,
+} from '../../lib/postCardPngLayout';
 
 function buildSignedInitData(
   userObj: Record<string, unknown>,
@@ -878,6 +885,66 @@ test('Followed account new post notifications protect anonymous privacy, exclude
   );
   assert.ok(String(postPayload.text).startsWith('📝'));
 });
+
+test('Post card PNG layout helpers wrap text, partition gallery thumbnails, format dates, and sanitize filenames', () => {
+  const lines = wrapTextLines(
+    'This is a content you create. Lorem ipsum dolor sit amet, consectetur adipiscing elit.',
+    22,
+    (s) => s.length
+  );
+  assert.ok(lines.length >= 3);
+  assert.ok(lines.every((l) => l.length <= 22));
+
+  // Long unbroken token splits safely without overflowing maxWidth
+  const longTokenLines = wrapTextLines('https://npost.app/very/long/unbroken/path/segment', 14, (s) => s.length);
+  assert.ok(longTokenLines.length >= 3);
+  assert.ok(longTokenLines.every((l) => l.length <= 14));
+
+  // Max lines clipping appends ellipsis
+  const clipped = wrapTextLines('Line one word two word three word four word five', 12, (s) => s.length, 2);
+  assert.equal(clipped.length, 2);
+  assert.ok(clipped[1].endsWith('...'));
+
+  // Media partitioning matches single, pair, and 2-main + 3-side-thumbnails + overflow count
+  assert.deepEqual(partitionCardMedia(['/img/1.jpg']), {
+    hasHighlightCard: false,
+    primaryImages: ['/img/1.jpg'],
+    sideThumbnails: [],
+    overflowCount: 0,
+  });
+
+  assert.deepEqual(
+    partitionCardMedia(['/img/1.jpg', '/img/2.jpg', '/img/3.jpg', '/img/4.jpg', '/img/5.jpg', '/img/6.jpg']),
+    {
+      hasHighlightCard: false,
+      primaryImages: ['/img/1.jpg', '/img/2.jpg'],
+      sideThumbnails: ['/img/3.jpg', '/img/4.jpg', '/img/5.jpg'],
+      overflowCount: 1,
+    }
+  );
+
+  assert.equal(
+    partitionCardMedia(['card://daily-streak', '/img/1.jpg']).hasHighlightCard,
+    true
+  );
+
+  // Relative & full timestamps
+  const now = new Date('2026-12-15T12:00:00.000Z').getTime();
+  assert.equal(formatRelativeShortTime('2026-12-15T11:58:00.000Z', now), '2 Min ago');
+  assert.equal(formatRelativeShortTime('2026-12-15T09:00:00.000Z', now), '3 Hr ago');
+  assert.ok(formatCardExportTimestamp('2026-01-04T13:21:00.000Z').includes('2026'));
+
+  // Filename protects anonymous post identity
+  assert.equal(
+    buildPostPngFilename({ id: 'p_123', isAnonymous: false, author: { id: 'u1', username: 'jobstevy' } }),
+    'npost-jobstevy-p_123.png'
+  );
+  assert.equal(
+    buildPostPngFilename({ id: 'p_999', isAnonymous: true, author: { id: 'anonymous', username: 'secret' } }),
+    'npost-anonymous-p_999.png'
+  );
+});
+
 
 
 

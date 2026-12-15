@@ -189,11 +189,17 @@ export async function hydratePostRow(postId: string, viewerId: string): Promise<
         ? buildAnonymousAuthorSummary()
         : await getPublicUserSummary(qp.authorId);
       if (qAuthor) {
+        const [qRepostsCount, qLikesCount] = await Promise.all([
+          db.post_reposts.countDocuments({ postId: qp._id, isStitch: false }),
+          db.post_likes.countDocuments({ postId: qp._id }),
+        ]);
         quotedPost = {
           id: qp._id,
           author: qAuthor,
           content: qp.content,
           hashtags: qp.hashtags ?? [],
+          repostsCount: qRepostsCount,
+          likesCount: qLikesCount,
           createdAt: qp.createdAt,
         };
       }

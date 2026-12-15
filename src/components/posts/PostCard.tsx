@@ -5,6 +5,7 @@ import {
   Flag,
   Gift,
   Heart,
+  ImageDown,
   MessageCircle,
   MoreHorizontal,
   Repeat2,
@@ -16,6 +17,7 @@ import type { PostDTO } from '../../shared/types';
 import { apiFetch } from '../../lib/api';
 import { useNPostStore } from '../../stores/useNPostStore';
 import { RoleBadge, UserAvatar, VerifiedBadge } from '../badges/RoleBadge';
+import { PostPngModal } from './PostPngModal';
 
 interface PostCardProps {
   post: PostDTO;
@@ -42,6 +44,7 @@ export function formatCompactNumber(n: number): string {
 export function PostCard({ post, onUpdate, compact = false }: PostCardProps) {
   const { navigate, showToast } = useNPostStore();
   const [menuOpen, setMenuOpen] = useState(false);
+  const [pngModalOpen, setPngModalOpen] = useState(false);
   const isAnonymousPost = Boolean(post.isAnonymous || post.author.id === 'anonymous');
 
   const toggleLike = async () => {
@@ -221,6 +224,17 @@ export function PostCard({ post, onUpdate, compact = false }: PostCardProps) {
                   )}
                   <button
                     type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setPngModalOpen(true);
+                    }}
+                    className="w-full px-3 py-2 text-left text-white hover:bg-white/5 flex items-center gap-2"
+                  >
+                    <ImageDown className="w-3.5 h-3.5 text-[#B14AFF]" />
+                    <span>Save card as PNG</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={handleReport}
                     className="w-full px-3 py-2 text-left text-rose-400 hover:bg-white/5 flex items-center gap-2"
                   >
@@ -376,6 +390,17 @@ export function PostCard({ post, onUpdate, compact = false }: PostCardProps) {
 
             <button
               type="button"
+              onClick={() => setPngModalOpen(true)}
+              aria-label="Convert post card to PNG"
+              title="Save card as PNG"
+              className="min-h-[38px] px-2 rounded-lg flex items-center gap-1.5 hover:text-white hover:bg-white/5 transition-colors"
+            >
+              <ImageDown className="w-4 h-4" />
+              <span className="hidden sm:inline">PNG</span>
+            </button>
+
+            <button
+              type="button"
               onClick={handleShare}
               aria-label="Share post"
               className="min-h-[38px] px-2 rounded-lg flex items-center justify-center hover:text-white hover:bg-white/5 transition-colors"
@@ -385,6 +410,11 @@ export function PostCard({ post, onUpdate, compact = false }: PostCardProps) {
           </div>
         </div>
       </div>
+
+      <PostPngModal
+        post={pngModalOpen ? post : null}
+        onClose={() => setPngModalOpen(false)}
+      />
     </article>
   );
 }
