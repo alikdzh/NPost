@@ -8,6 +8,11 @@ import {
   getNextMilestone,
 } from './streakRules';
 import { getPlatformConfig } from './platformConfig';
+import {
+  buildPartnerCheckInNotificationContent,
+  dispatchNotification,
+  dispatchNotificationsBatch,
+} from './notifications';
 import { realtimeHub } from '../ws';
 
 export interface CheckInOutcome {
@@ -199,6 +204,29 @@ export async function performStreakCheckIn(params: {
       protectedByFreeze: evalRes.protectedByFreeze,
     };
     realtimeHub.broadcast({ type: 'STREAK_UPDATED', payload: { type, streakId, ...outcome } });
+
+    if (partnerId && partnerId !== userId) {
+      const actorName = actorUser?.displayName || actorUser?.username || 'Your partner';
+      const copy = buildPartnerCheckInNotificationContent({
+        streakType: type,
+        actorDisplayName: actorName,
+        actorUsername: actorUser?.username,
+        newDays: evalRes.newCurrentDays,
+        streakAdvanced: evalRes.streakAdvanced,
+        protectedByFreeze: evalRes.protectedByFreeze,
+      });
+      await dispatchNotification({
+        userId: partnerId,
+        category: 'STREAK',
+        type: 'PARTNER_CHECKIN',
+        actorId: userId,
+        title: copy.title,
+        body: copy.body,
+        targetRoute: type === 'FRIEND' ? `/streak/friend/${streakId}` : `/streak/couple/${streakId}`,
+        createdAt: nowIso,
+      }).catch(() => undefined);
+    }
+
     return outcome;
   }
 
@@ -315,6 +343,38 @@ export async function performStreakCheckIn(params: {
     protectedByFreeze: evalGroup.protectedByFreeze,
   };
   realtimeHub.broadcast({ type: 'STREAK_UPDATED', payload: { type, streakId, ...outcome } });
+
+  const members = await db.group_members.find({ groupId: streakId }).toArray();
+  const otherMemberIds = Array.from(
+    new Set(members.map((m) => m.userId).filter((id) => id && id !== userId))
+  );
+  if (otherMemberIds.length > 0) {
+    const actorName = actorUser?.displayName || actorUser?.username || 'A group member';
+    const copy = buildPartnerCheckInNotificationContent({
+      streakType: 'GROUP',
+      actorDisplayName: actorName,
+      actorUsername: actorUser?.username,
+      streakName: group.name,
+      newDays: evalGroup.newCurrentDays,
+      streakAdvanced: evalGroup.streakAdvanced,
+      checkedCountToday: checkedCount + 1,
+      minMembersPerDay: group.minMembersPerDay,
+      protectedByFreeze: evalGroup.protectedByFreeze,
+    });
+    await dispatchNotificationsBatch(
+      otherMemberIds.map((memberId) => ({
+        userId: memberId,
+        category: 'STREAK',
+        type: 'GROUP_PARTNER_CHECKIN',
+        actorId: userId,
+        title: copy.title,
+        body: copy.body,
+        targetRoute: `/streak/group/${streakId}`,
+        createdAt: nowIso,
+      }))
+    ).catch(() => undefined);
+  }
+
   return outcome;
 }
 

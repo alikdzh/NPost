@@ -12,7 +12,12 @@ import {
   parseAndValidateMediaBuffer,
 } from '../core/mediaValidation';
 import { realtimeHub } from '../ws';
-import { dispatchNotification } from '../core/notifications';
+import {
+  buildFollowedNewPostNotificationContent,
+  dispatchNotification,
+  dispatchNotificationsBatch,
+  filterFollowerNotificationRecipients,
+} from '../core/notifications';
 import { getPlatformConfig } from '../core/platformConfig';
 import type { CommentDTO, UserSearchResultDTO } from '../../shared/types';
 
@@ -179,6 +184,46 @@ router.post(
 
     const post = await hydratePostRow(postId, req.auth!.userId);
     realtimeHub.broadcast({ type: 'POST_CREATED', payload: post });
+
+    if (!parsed.data.isAnonymous) {
+      const authorId = req.auth!.userId;
+      const [followers, blockers, muters] = await Promise.all([
+        db.follows.find({ followingId: authorId }).toArray(),
+        db.user_blocks.find({ blockedId: authorId }).toArray(),
+        db.user_mutes.find({ mutedId: authorId }).toArray(),
+      ]);
+
+      const recipientIds = filterFollowerNotificationRecipients({
+        authorId,
+        isAnonymous: false,
+        followerIds: followers.map((f) => f.followerId),
+        blockedByUserIds: blockers.map((b) => b.blockerId),
+        mutedByUserIds: muters.map((m) => m.muterId),
+      });
+
+      if (recipientIds.length > 0) {
+        const postCopy = buildFollowedNewPostNotificationContent({
+          authorDisplayName: req.auth!.displayName,
+          authorUsername: req.auth!.username,
+          postContent: parsed.data.content,
+          postId,
+          hasMedia: (parsed.data.mediaUrls?.length ?? 0) > 0,
+        });
+        await dispatchNotificationsBatch(
+          recipientIds.map((followerId) => ({
+            userId: followerId,
+            category: 'SOCIAL',
+            type: 'FOLLOWED_NEW_POST',
+            actorId: authorId,
+            title: postCopy.title,
+            body: postCopy.body,
+            targetRoute: postCopy.targetRoute,
+            createdAt: nowIso,
+          }))
+        ).catch(() => undefined);
+      }
+    }
+
     res.status(201).json({ post });
   })
 );

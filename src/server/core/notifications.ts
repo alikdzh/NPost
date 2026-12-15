@@ -86,10 +86,13 @@ function resolveNotificationEmoji(type: string, category: NotificationDoc['categ
     type === 'STREAK_INVITE' ||
     type === 'GROUP_REMINDER' ||
     type === 'STREAK_DAILY_REMINDER' ||
+    type === 'PARTNER_CHECKIN' ||
+    type === 'GROUP_PARTNER_CHECKIN' ||
     category === 'STREAK'
   ) {
     return '🔥';
   }
+  if (type === 'FOLLOWED_NEW_POST') return '📝';
   if (type === 'LIKE') return '❤️';
   if (type === 'COMMENT') return '💬';
   if (type === 'FOLLOW') return '👤';
@@ -97,6 +100,111 @@ function resolveNotificationEmoji(type: string, category: NotificationDoc['categ
   if (type === 'COIN_TOPUP') return '🪙';
   if (type === 'ANNOUNCEMENT') return '📢';
   return '🔔';
+}
+
+export function buildPartnerCheckInNotificationContent(params: {
+  streakType: 'FRIEND' | 'COUPLE' | 'GROUP';
+  actorDisplayName: string;
+  actorUsername?: string | null;
+  streakName?: string | null;
+  newDays: number;
+  streakAdvanced: boolean;
+  checkedCountToday?: number;
+  minMembersPerDay?: number;
+  protectedByFreeze?: boolean;
+}): { title: string; body: string } {
+  const actorLabel =
+    params.actorDisplayName.trim() ||
+    (params.actorUsername ? `@${params.actorUsername}` : 'Your partner');
+
+  if (params.streakType === 'GROUP') {
+    const groupLabel = params.streakName?.trim() || 'your group streak';
+    const progressText =
+      params.checkedCountToday != null && params.minMembersPerDay != null
+        ? ` (${params.checkedCountToday}/${params.minMembersPerDay} today)`
+        : '';
+
+    if (params.streakAdvanced) {
+      return {
+        title: `${actorLabel} completed ${groupLabel} for today!`,
+        body: `Daily goal reached${progressText}. ${groupLabel} is now on a ${params.newDays}-day streak!`,
+      };
+    }
+
+    return {
+      title: `${actorLabel} checked in to ${groupLabel}`,
+      body: `${actorLabel} checked in${progressText}. Keep the ${params.newDays}-day group streak going!`,
+    };
+  }
+
+  const kindLabel = params.streakType === 'COUPLE' ? 'couple' : 'friend';
+  if (params.streakAdvanced) {
+    const freezeNote = params.protectedByFreeze ? ' (protected by Streak Freeze ❄️)' : '';
+    return {
+      title: `${actorLabel} checked in — Day ${params.newDays} complete!`,
+      body: `Both of you checked in today! Your ${kindLabel} streak is now ${params.newDays} day${params.newDays === 1 ? '' : 's'}${freezeNote}.`,
+    };
+  }
+
+  return {
+    title: `${actorLabel} checked in for your ${kindLabel} streak!`,
+    body: `Your turn today to lock in your ${params.newDays}-day ${kindLabel} streak.`,
+  };
+}
+
+export function filterFollowerNotificationRecipients(params: {
+  authorId: string;
+  isAnonymous: boolean;
+  followerIds: string[];
+  blockedByUserIds?: Iterable<string>;
+  mutedByUserIds?: Iterable<string>;
+}): string[] {
+  if (params.isAnonymous) return [];
+  const blocked = new Set(params.blockedByUserIds ?? []);
+  const muted = new Set(params.mutedByUserIds ?? []);
+  const seen = new Set<string>();
+  const eligible: string[] = [];
+
+  for (const followerId of params.followerIds) {
+    if (!followerId || followerId === params.authorId) continue;
+    if (blocked.has(followerId) || muted.has(followerId)) continue;
+    if (seen.has(followerId)) continue;
+    seen.add(followerId);
+    eligible.push(followerId);
+  }
+  return eligible;
+}
+
+export function buildFollowedNewPostNotificationContent(params: {
+  authorDisplayName: string;
+  authorUsername?: string | null;
+  postContent: string;
+  postId: string;
+  hasMedia?: boolean;
+}): { title: string; body: string; targetRoute: string } {
+  const authorLabel =
+    params.authorDisplayName.trim() ||
+    (params.authorUsername ? `@${params.authorUsername}` : 'Someone you follow');
+  const handleSuffix = params.authorUsername ? ` (@${params.authorUsername})` : '';
+  const normalizedContent = params.postContent.replace(/\s+/g, ' ').trim();
+
+  let body: string;
+  if (normalizedContent.length > 0) {
+    body =
+      normalizedContent.length > 120
+        ? `${normalizedContent.slice(0, 117).trimEnd()}...`
+        : normalizedContent;
+  } else if (params.hasMedia) {
+    body = 'Shared a new media post on NPost.';
+  } else {
+    body = 'Check out their latest post on NPost.';
+  }
+
+  return {
+    title: `${authorLabel}${handleSuffix} shared a new post`,
+    body,
+    targetRoute: `/post/${params.postId}`,
+  };
 }
 
 export function buildTelegramNotificationPayload(

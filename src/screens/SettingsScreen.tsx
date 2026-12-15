@@ -336,6 +336,38 @@ export function SettingsScreen() {
                 />
               </label>
 
+              <label className="px-4 py-3.5 flex items-center justify-between gap-3 cursor-pointer">
+                <div>
+                  <p className="text-white font-medium">Streak Partner Check-In Alerts</p>
+                  <p className="text-xs text-[#706B80]">
+                    Notify when your friend, couple, or group partner checks in
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  aria-label="Streak partner check-in alerts"
+                  checked={settings.notificationsStreaks}
+                  onChange={(e) => updateSetting({ notificationsStreaks: e.target.checked })}
+                  className="w-4 h-4 accent-[#8B35F5]"
+                />
+              </label>
+
+              <label className="px-4 py-3.5 flex items-center justify-between gap-3 cursor-pointer">
+                <div>
+                  <p className="text-white font-medium">Followed Account Post & Social Alerts</p>
+                  <p className="text-xs text-[#706B80]">
+                    Notify when accounts you follow publish a post, like, or comment
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  aria-label="Followed account post and social alerts"
+                  checked={settings.notificationsSocial}
+                  onChange={(e) => updateSetting({ notificationsSocial: e.target.checked })}
+                  className="w-4 h-4 accent-[#8B35F5]"
+                />
+              </label>
+
               {/* Daily Streak Push Reminder Time Settings */}
               <div className="px-4 py-3.5 space-y-3">
                 <label className="flex items-center justify-between gap-3 cursor-pointer">

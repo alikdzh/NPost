@@ -42,7 +42,10 @@ import {
   resolveTelegramLoginAvatarUpdate,
 } from './mediaValidation';
 import {
+  buildFollowedNewPostNotificationContent,
+  buildPartnerCheckInNotificationContent,
   buildTelegramNotificationPayload,
+  filterFollowerNotificationRecipients,
   getPublicAppBaseUrl,
   isBotNotificationAllowed,
   isUserOpeningMiniApp,
@@ -756,6 +759,126 @@ test('Developer platform config resolves overrides, validates bounds, and suppor
   assert.equal(customGift.ok, true);
   assert.equal(customGift.newRecipientBalance, 190);
 });
+
+test('Partner streak check-in notification copy handles pending partner, completed day, and group progress', () => {
+  const waitingPartner = buildPartnerCheckInNotificationContent({
+    streakType: 'COUPLE',
+    actorDisplayName: 'Alya',
+    actorUsername: 'alya',
+    newDays: 14,
+    streakAdvanced: false,
+  });
+  assert.ok(waitingPartner.title.includes('Alya checked in for your couple streak'));
+  assert.ok(waitingPartner.body.includes('14-day couple streak'));
+
+  const completedDay = buildPartnerCheckInNotificationContent({
+    streakType: 'FRIEND',
+    actorDisplayName: 'Raka',
+    newDays: 15,
+    streakAdvanced: true,
+    protectedByFreeze: true,
+  });
+  assert.ok(completedDay.title.includes('Day 15 complete'));
+  assert.ok(completedDay.body.includes('Both of you checked in today'));
+  assert.ok(completedDay.body.includes('Streak Freeze'));
+
+  const groupProgress = buildPartnerCheckInNotificationContent({
+    streakType: 'GROUP',
+    actorDisplayName: 'Nadia',
+    streakName: 'Morning Builders',
+    newDays: 9,
+    streakAdvanced: false,
+    checkedCountToday: 2,
+    minMembersPerDay: 3,
+  });
+  assert.ok(groupProgress.title.includes('Nadia checked in to Morning Builders'));
+  assert.ok(groupProgress.body.includes('(2/3 today)'));
+
+  const groupCompleted = buildPartnerCheckInNotificationContent({
+    streakType: 'GROUP',
+    actorDisplayName: 'Nadia',
+    streakName: 'Morning Builders',
+    newDays: 10,
+    streakAdvanced: true,
+    checkedCountToday: 3,
+    minMembersPerDay: 3,
+  });
+  assert.ok(groupCompleted.title.includes('completed Morning Builders'));
+  assert.ok(groupCompleted.body.includes('10-day streak'));
+
+  const partnerPayload = buildTelegramNotificationPayload(
+    {
+      category: 'STREAK',
+      type: 'PARTNER_CHECKIN',
+      title: completedDay.title,
+      body: completedDay.body,
+      invitationId: null,
+      invitationType: null,
+      targetRoute: '/streak/friend/fs_1',
+    },
+    '123456'
+  );
+  assert.ok(String(partnerPayload.text).startsWith('🔥'));
+});
+
+test('Followed account new post notifications protect anonymous privacy, exclude blocks/mutes, and format Telegram payloads', () => {
+  // CRITICAL: anonymous posts must never notify followers
+  assert.deepEqual(
+    filterFollowerNotificationRecipients({
+      authorId: 'u_author',
+      isAnonymous: true,
+      followerIds: ['u_f1', 'u_f2'],
+    }),
+    []
+  );
+
+  // Exclude self, duplicates, blockers, and muters
+  assert.deepEqual(
+    filterFollowerNotificationRecipients({
+      authorId: 'u_author',
+      isAnonymous: false,
+      followerIds: ['u_author', 'u_f1', 'u_f2', 'u_f1', 'u_blocked', 'u_muted'],
+      blockedByUserIds: ['u_blocked'],
+      mutedByUserIds: ['u_muted'],
+    }),
+    ['u_f1', 'u_f2']
+  );
+
+  const longContent = 'A'.repeat(150);
+  const copy = buildFollowedNewPostNotificationContent({
+    authorDisplayName: 'Alya',
+    authorUsername: 'alya',
+    postContent: longContent,
+    postId: 'p_abc123',
+  });
+  assert.equal(copy.title, 'Alya (@alya) shared a new post');
+  assert.equal(copy.targetRoute, '/post/p_abc123');
+  assert.ok(copy.body.endsWith('...'));
+  assert.ok(copy.body.length <= 120);
+
+  const mediaOnlyCopy = buildFollowedNewPostNotificationContent({
+    authorDisplayName: 'Alya',
+    postContent: '   ',
+    postId: 'p_img1',
+    hasMedia: true,
+  });
+  assert.equal(mediaOnlyCopy.body, 'Shared a new media post on NPost.');
+
+  const postPayload = buildTelegramNotificationPayload(
+    {
+      category: 'SOCIAL',
+      type: 'FOLLOWED_NEW_POST',
+      title: copy.title,
+      body: copy.body,
+      invitationId: null,
+      invitationType: null,
+      targetRoute: copy.targetRoute,
+    },
+    '123456'
+  );
+  assert.ok(String(postPayload.text).startsWith('📝'));
+});
+
 
 
 
