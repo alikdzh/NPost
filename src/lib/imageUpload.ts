@@ -1,4 +1,10 @@
 import { apiFetch } from './api';
+import {
+  computeScaledDimensions,
+  MAX_POST_DATA_URL_LENGTH,
+  POST_IMAGE_COMPRESSION_PASSES,
+  validatePostImageInput,
+} from './postImageCompressionRules';
 
 export type ProfileMediaKind = 'avatar' | 'cover';
 
@@ -7,8 +13,32 @@ export interface UploadedProfileMedia {
   mimeType: string;
 }
 
+export interface CompressedPostImageResult {
+  dataUrl: string;
+  mimeType: string;
+  originalBytes: number;
+  compressedBytes: number;
+  width: number;
+  height: number;
+}
+
 const ALLOWED_STATIC_IMAGES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
 const ALLOWED_COVER_VIDEOS = new Set(['video/mp4', 'video/webm']);
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        resolve(reader.result);
+      } else {
+        reject(new Error('Failed to encode compressed image.'));
+      }
+    };
+    reader.onerror = () => reject(new Error('Failed to read image data.'));
+    reader.readAsDataURL(blob);
+  });
+}
 
 async function compressStaticImageToBlob(
   file: File,
@@ -65,6 +95,94 @@ async function compressStaticImageToBlob(
       throw new Error('Failed to process image.');
     }
     return { blob, mimeType };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+/**
+ * Automatically compresses static post photos (up to 15 MB) in the browser using
+ * WebP/JPEG Canvas encoding so multiple high-res photos fit quickly inside post payloads.
+ * Preserves small animated GIFs without stripping frames.
+ */
+export async function compressPostImageToDataUrl(file: File): Promise<CompressedPostImageResult> {
+  const check = validatePostImageInput(file);
+  if (!check.ok) {
+    throw new Error(check.error);
+  }
+
+  if (check.mode === 'PASSTHROUGH_GIF') {
+    const dataUrl = await blobToDataUrl(file);
+    return {
+      dataUrl,
+      mimeType: 'image/gif',
+      originalBytes: file.size,
+      compressedBytes: file.size,
+      width: 0,
+      height: 0,
+    };
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Unable to decode selected image.'));
+      el.src = objectUrl;
+    });
+
+    const srcW = img.naturalWidth || img.width;
+    const srcH = img.naturalHeight || img.height;
+    if (!srcW || !srcH) {
+      throw new Error('Invalid image dimensions.');
+    }
+
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Canvas image compression is unavailable.');
+    }
+
+    const encodePass = (mime: string, quality: number) =>
+      new Promise<Blob | null>((resolve) => canvas.toBlob((b) => resolve(b), mime, quality));
+
+    let bestResult: CompressedPostImageResult | null = null;
+
+    for (const pass of POST_IMAGE_COMPRESSION_PASSES) {
+      const { width, height } = computeScaledDimensions(srcW, srcH, pass.maxDimension);
+      canvas.width = width;
+      canvas.height = height;
+      ctx.clearRect(0, 0, width, height);
+      ctx.drawImage(img, 0, 0, width, height);
+
+      let blob = await encodePass('image/webp', pass.quality);
+      let mimeType = 'image/webp';
+      if (!blob || blob.type !== 'image/webp') {
+        blob = await encodePass('image/jpeg', pass.quality);
+        mimeType = 'image/jpeg';
+      }
+      if (!blob) continue;
+
+      const dataUrl = await blobToDataUrl(blob);
+      bestResult = {
+        dataUrl,
+        mimeType,
+        originalBytes: file.size,
+        compressedBytes: blob.size,
+        width,
+        height,
+      };
+
+      if (dataUrl.length <= MAX_POST_DATA_URL_LENGTH) {
+        return bestResult;
+      }
+    }
+
+    if (!bestResult) {
+      throw new Error('Failed to compress image.');
+    }
+    return bestResult;
   } finally {
     URL.revokeObjectURL(objectUrl);
   }

@@ -59,6 +59,13 @@ import {
   partitionCardMedia,
   wrapTextLines,
 } from '../../lib/postCardPngLayout';
+import {
+  canFitPostMediaBudget,
+  computeScaledDimensions,
+  formatBytesCompact,
+  POST_IMAGE_COMPRESSION_PASSES,
+  validatePostImageInput,
+} from '../../lib/postImageCompressionRules';
 
 function buildSignedInitData(
   userObj: Record<string, unknown>,
@@ -944,6 +951,44 @@ test('Post card PNG layout helpers wrap text, partition gallery thumbnails, form
     'npost-anonymous-p_999.png'
   );
 });
+
+test('Post image compression rules accept large static photos, guard SVG/GIF limits, and scale proportionally', () => {
+  // 8 MB JPEG accepted for browser compression
+  assert.deepEqual(validatePostImageInput({ type: 'image/jpeg', size: 8 * 1024 * 1024 }), {
+    ok: true,
+    mode: 'COMPRESS_STATIC',
+  });
+  // > 15 MB rejected
+  assert.equal(validatePostImageInput({ type: 'image/png', size: 16 * 1024 * 1024 }).ok, false);
+  // SVG rejected for XSS safety
+  assert.equal(validatePostImageInput({ type: 'image/svg+xml', size: 1024 }).ok, false);
+  // Small GIF preserved as passthrough, oversized GIF rejected
+  assert.deepEqual(validatePostImageInput({ type: 'image/gif', size: 900_000 }), {
+    ok: true,
+    mode: 'PASSTHROUGH_GIF',
+  });
+  assert.equal(validatePostImageInput({ type: 'image/gif', size: 2_000_000 }).ok, false);
+
+  // Proportional scaling never upscales small photos and scales down 4K photos cleanly
+  assert.deepEqual(computeScaledDimensions(800, 600, 1440), { width: 800, height: 600 });
+  assert.deepEqual(computeScaledDimensions(4000, 2000, 1440), { width: 1440, height: 720 });
+  assert.deepEqual(computeScaledDimensions(2000, 4000, 1440), { width: 720, height: 1440 });
+
+  // Progressive passes descend in dimension & quality
+  assert.ok(POST_IMAGE_COMPRESSION_PASSES.length >= 3);
+  assert.ok(
+    POST_IMAGE_COMPRESSION_PASSES[0].maxDimension > POST_IMAGE_COMPRESSION_PASSES[1].maxDimension
+  );
+
+  // Total media budget allows 4 compressed images (~800KB each = 3.2MB <= 3.5MB)
+  const chunk = 'x'.repeat(800_000);
+  assert.equal(canFitPostMediaBudget([chunk, chunk, chunk], chunk), true);
+  assert.equal(canFitPostMediaBudget([chunk, chunk, chunk, chunk], chunk), false);
+
+  assert.equal(formatBytesCompact(512_000), '500 KB');
+  assert.equal(formatBytesCompact(2_621_440), '2.5 MB');
+});
+
 
 
 

@@ -2,6 +2,12 @@ import { useRef, useState } from 'react';
 import { AtSign, EyeOff, Globe, Hash, ImagePlus, X } from 'lucide-react';
 import type { PostDTO } from '../shared/types';
 import { apiFetch } from '../lib/api';
+import { compressPostImageToDataUrl } from '../lib/imageUpload';
+import {
+  canFitPostMediaBudget,
+  formatBytesCompact,
+  MAX_POST_IMAGES_COUNT,
+} from '../lib/postImageCompressionRules';
 import { useNPostStore } from '../stores/useNPostStore';
 import { AppShell } from '../components/layout/AppShell';
 import { RoleBadge, UserAvatar } from '../components/badges/RoleBadge';
@@ -13,27 +19,48 @@ export function CreatePostScreen() {
   const [replyPolicy, setReplyPolicy] = useState<'EVERYONE' | 'FOLLOWERS' | 'MENTIONED'>('EVERYONE');
   const [isAnonymous, setIsAnonymous] = useState(false);
   const [mediaUrls, setMediaUrls] = useState<string[]>([]);
+  const [compressingCount, setCompressingCount] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  const handleImageSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files ?? []).slice(0, 4 - mediaUrls.length);
-    for (const file of files) {
-      if (!file.type.startsWith('image/')) {
-        showToast('Only image files are supported.', 'error');
-        continue;
-      }
-      if (file.size > 1_200_000) {
-        showToast('Please select images under 1.2 MB.', 'error');
-        continue;
-      }
-      const reader = new FileReader();
-      reader.onload = () => {
-        if (typeof reader.result === 'string') {
-          setMediaUrls((prev) => [...prev.slice(0, 3), reader.result as string]);
+  const handleImageSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const remainingSlots = MAX_POST_IMAGES_COUNT - mediaUrls.length;
+    const files = Array.from(e.target.files ?? []).slice(0, Math.max(0, remainingSlots));
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    setCompressingCount((c) => c + files.length);
+    let currentUrls = [...mediaUrls];
+    let addedCount = 0;
+    let totalOrig = 0;
+    let totalCompressed = 0;
+
+    try {
+      for (const file of files) {
+        try {
+          const result = await compressPostImageToDataUrl(file);
+          if (!canFitPostMediaBudget(currentUrls, result.dataUrl)) {
+            showToast('Total post media size limit reached (max 4 optimized images).', 'error');
+            break;
+          }
+          currentUrls = [...currentUrls, result.dataUrl];
+          setMediaUrls(currentUrls);
+          addedCount += 1;
+          totalOrig += result.originalBytes;
+          totalCompressed += result.compressedBytes;
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : 'Unable to process image.', 'error');
         }
-      };
-      reader.readAsDataURL(file);
+      }
+
+      if (addedCount > 0 && totalCompressed < totalOrig) {
+        showToast(
+          `${addedCount} image${addedCount > 1 ? 's' : ''} compressed (${formatBytesCompact(totalOrig)} → ${formatBytesCompact(totalCompressed)})`,
+          'success'
+        );
+      }
+    } finally {
+      setCompressingCount((c) => Math.max(0, c - files.length));
     }
   };
 
@@ -191,18 +218,25 @@ export function CreatePostScreen() {
           <input
             ref={fileRef}
             type="file"
-            accept="image/*"
+            accept="image/jpeg,image/png,image/webp,image/gif,image/*"
             multiple
             onChange={handleImageSelect}
             className="hidden"
           />
           <button
             type="button"
+            disabled={compressingCount > 0 || mediaUrls.length >= MAX_POST_IMAGES_COUNT}
             onClick={() => fileRef.current?.click()}
-            className="npost-card rounded-xl px-3.5 py-3 flex items-center gap-2.5 text-[#A5A0B5] hover:text-white hover:border-[#B14AFF]/40 min-h-[44px]"
+            className="npost-card rounded-xl px-3.5 py-3 flex items-center gap-2.5 text-[#A5A0B5] hover:text-white hover:border-[#B14AFF]/40 disabled:opacity-45 min-h-[44px]"
           >
             <ImagePlus className="w-4 h-4 text-[#B14AFF]" />
-            <span>Add media</span>
+            <span>
+              {compressingCount > 0
+                ? 'Compressing...'
+                : mediaUrls.length >= MAX_POST_IMAGES_COUNT
+                  ? 'Max 4 photos'
+                  : 'Add media'}
+            </span>
           </button>
           <button
             type="button"
@@ -237,10 +271,16 @@ export function CreatePostScreen() {
         <div className="space-y-2 pt-2">
           <button
             type="submit"
-            disabled={!content.trim() || submitting}
+            disabled={!content.trim() || submitting || compressingCount > 0}
             className="w-full py-3.5 rounded-xl npost-gradient disabled:opacity-40 text-sm font-semibold text-white shadow-lg shadow-[#8B35F5]/25 min-h-[48px]"
           >
-            {submitting ? 'Publishing...' : isAnonymous ? 'Publish Anonymously' : 'Publish'}
+            {compressingCount > 0
+              ? 'Optimizing media...'
+              : submitting
+                ? 'Publishing...'
+                : isAnonymous
+                  ? 'Publish Anonymously'
+                  : 'Publish'}
           </button>
           <p className="text-center text-xs text-[#706B80]">
             {isAnonymous
