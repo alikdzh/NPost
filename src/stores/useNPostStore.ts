@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { PermissionKey, UserProfileDTO } from '../shared/types';
+import type { PermissionKey, PostDTO, UserProfileDTO } from '../shared/types';
 import { apiFetch, getTelegramInitData, getTelegramWebApp, setAuthToken } from '../lib/api';
 
 export type SheetModal =
@@ -23,6 +23,15 @@ export interface PreviewAccountOption {
   role: string;
 }
 
+export type FeedTab = 'for_you' | 'following' | 'trending';
+
+export interface FeedTabCache {
+  posts: PostDTO[];
+  nextCursor: string | null;
+  fetchedAt: number;
+  scrollY: number;
+}
+
 interface NPostState {
   currentUser: UserProfileDTO | null;
   permissions: PermissionKey[];
@@ -34,6 +43,9 @@ interface NPostState {
   botUsername: string;
   route: string;
   history: string[];
+  routeScrollY: Record<string, number>;
+  homeActiveTab: FeedTab;
+  feedCache: Partial<Record<FeedTab, FeedTabCache>>;
   unreadNotifications: number;
   modal: SheetModal;
   toast: { message: string; tone: 'success' | 'error' | 'info' } | null;
@@ -43,6 +55,10 @@ interface NPostState {
   refreshUser: () => Promise<void>;
   navigate: (to: string) => void;
   goBack: () => void;
+  setHomeActiveTab: (tab: FeedTab) => void;
+  setFeedCache: (tab: FeedTab, cache: FeedTabCache) => void;
+  updateCachedPost: (updated: PostDTO) => void;
+  invalidateFeedCache: (tab?: FeedTab) => void;
   setUnreadNotifications: (count: number) => void;
   openModal: (modal: SheetModal) => void;
   showToast: (message: string, tone?: 'success' | 'error' | 'info') => void;
@@ -65,6 +81,9 @@ export const useNPostStore = create<NPostState>((set, get) => ({
   botUsername: '',
   route: normalizeInitialRoute(),
   history: ['/home'],
+  routeScrollY: {},
+  homeActiveTab: 'for_you',
+  feedCache: {},
   unreadNotifications: 0,
   modal: null,
   toast: null,
@@ -122,19 +141,21 @@ export const useNPostStore = create<NPostState>((set, get) => ({
 
       setAuthToken(sessionData.token);
 
-      const notifRes = await apiFetch<{ unreadCount: number }>('/api/v1/notifications').catch(
-        () => ({ unreadCount: 0 })
-      );
-
+      // Unlock UI immediately after auth; fetch unread badge asynchronously
       set({
         currentUser: sessionData.user,
         permissions: sessionData.permissions ?? [],
         authMode: sessionData.authMode,
         previewAccounts: previewRes.accounts ?? [],
         botUsername,
-        unreadNotifications: notifRes.unreadCount ?? 0,
         isBooting: false,
       });
+
+      void apiFetch<{ unreadCount: number }>('/api/v1/notifications')
+        .then((notifRes) => {
+          set({ unreadNotifications: notifRes.unreadCount ?? 0 });
+        })
+        .catch(() => undefined);
     } catch (err) {
       set({
         isBooting: false,
@@ -155,15 +176,18 @@ export const useNPostStore = create<NPostState>((set, get) => ({
         body: JSON.stringify({ username }),
       });
       setAuthToken(data.token);
-      const notifRes = await apiFetch<{ unreadCount: number }>('/api/v1/notifications').catch(
-        () => ({ unreadCount: 0 })
-      );
       set({
         currentUser: data.user,
         permissions: data.permissions ?? [],
         authMode: data.authMode,
-        unreadNotifications: notifRes.unreadCount ?? 0,
+        feedCache: {},
+        routeScrollY: {},
       });
+      void apiFetch<{ unreadCount: number }>('/api/v1/notifications')
+        .then((notifRes) => {
+          set({ unreadNotifications: notifRes.unreadCount ?? 0 });
+        })
+        .catch(() => undefined);
       if (get().route.startsWith('/admin') && data.user.role === 'USER') {
         get().navigate('/home');
       }
@@ -186,27 +210,64 @@ export const useNPostStore = create<NPostState>((set, get) => ({
 
   navigate: (to: string) => {
     const clean = to.startsWith('/') ? to : `/${to}`;
-    const { route, history } = get();
+    const { route, history, routeScrollY } = get();
     if (route === clean) return;
+    const savedY = window.scrollY || 0;
     window.history.pushState({}, '', clean);
     window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
-    set({ route: clean, history: [...history.slice(-20), clean] });
+    set({
+      route: clean,
+      history: [...history.slice(-20), clean],
+      routeScrollY: { ...routeScrollY, [route]: savedY },
+    });
   },
 
   goBack: () => {
-    const { history } = get();
+    const { history, routeScrollY } = get();
     if (history.length > 1) {
       const nextHistory = history.slice(0, -1);
       const target = nextHistory[nextHistory.length - 1] || '/home';
+      const restoreY = routeScrollY[target] ?? 0;
       window.history.pushState({}, '', target);
-      window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
       set({ route: target, history: nextHistory });
+      requestAnimationFrame(() => {
+        window.scrollTo({ top: restoreY, left: 0, behavior: 'auto' });
+      });
     } else {
       window.history.pushState({}, '', '/home');
       window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
       set({ route: '/home', history: ['/home'] });
     }
   },
+
+  setHomeActiveTab: (tab) => set({ homeActiveTab: tab }),
+
+  setFeedCache: (tab, cache) =>
+    set((state) => ({
+      feedCache: { ...state.feedCache, [tab]: cache },
+    })),
+
+  updateCachedPost: (updated) =>
+    set((state) => {
+      const nextCache: Partial<Record<FeedTab, FeedTabCache>> = {};
+      for (const tabKey of Object.keys(state.feedCache) as FeedTab[]) {
+        const entry = state.feedCache[tabKey];
+        if (!entry) continue;
+        nextCache[tabKey] = {
+          ...entry,
+          posts: entry.posts.map((p) => (p.id === updated.id ? updated : p)),
+        };
+      }
+      return { feedCache: nextCache };
+    }),
+
+  invalidateFeedCache: (tab) =>
+    set((state) => {
+      if (!tab) return { feedCache: {} };
+      const copy = { ...state.feedCache };
+      delete copy[tab];
+      return { feedCache: copy };
+    }),
 
   setUnreadNotifications: (count: number) => set({ unreadNotifications: count }),
 

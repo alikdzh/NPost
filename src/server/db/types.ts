@@ -65,6 +65,7 @@ export interface UserSettingsDoc {
   streakReminderEnabled?: boolean;
   streakReminderTime?: string;
   lastStreakReminderDayKey?: string | null;
+  lastMidnightWarningDayKey?: string | null;
   theme: 'OBSIDIAN_VIOLET' | 'MIDNIGHT_DARK';
   language: 'en' | 'id';
 }
@@ -372,6 +373,10 @@ export interface MediaAssetDoc {
   createdAt: string;
 }
 
+export interface FindQueryOptions {
+  projection?: Record<string, 0 | 1>;
+}
+
 export interface CursorLike<T> {
   sort(spec: Record<string, 1 | -1>): CursorLike<T>;
   limit(n: number): CursorLike<T>;
@@ -379,8 +384,8 @@ export interface CursorLike<T> {
 }
 
 export interface CollectionLike<T extends { _id: string }> {
-  findOne(filter: Record<string, unknown>): Promise<T | null>;
-  find(filter?: Record<string, unknown>): CursorLike<T>;
+  findOne(filter: Record<string, unknown>, options?: FindQueryOptions): Promise<T | null>;
+  find(filter?: Record<string, unknown>, options?: FindQueryOptions): CursorLike<T>;
   insertOne(doc: T): Promise<{ insertedId: string }>;
   insertMany(docs: T[]): Promise<{ insertedCount: number }>;
   updateOne(

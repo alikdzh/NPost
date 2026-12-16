@@ -14,9 +14,13 @@ import {
   CORE_SEEDED_SETTING_KEYS,
   getDefaultPlatformConfig,
   getRuntimeEnvSummary,
+  invalidatePlatformConfigCache,
   resolvePlatformConfig,
   validateConfigUpdates,
 } from '../core/platformConfig';
+import { cacheDelByPrefix } from '../core/cache';
+import { getPerformanceSnapshot } from '../core/perfMetrics';
+import { invalidateUserSummaryCache } from '../db/queries';
 import {
   asyncHandler,
   requireAuth,
@@ -192,6 +196,14 @@ router.get(
 );
 
 router.get(
+  '/performance',
+  requirePermission('analytics.view'),
+  asyncHandler(async (_req, res) => {
+    res.json(getPerformanceSnapshot());
+  })
+);
+
+router.get(
   '/users',
   requirePermission('users.view'),
   asyncHandler(async (req, res) => {
@@ -282,6 +294,8 @@ router.patch(
       ip: req.ip,
     });
 
+    await invalidateUserSummaryCache(targetId);
+
     res.json({ ok: true, status: parsed.data.status });
   })
 );
@@ -341,6 +355,8 @@ router.patch(
       reason: parsed.data.reason,
       ip: req.ip,
     });
+
+    await invalidateUserSummaryCache(targetId);
 
     res.json({ ok: true, role: parsed.data.role });
   })
@@ -809,6 +825,12 @@ router.post(
       payload: { type: streakType, streakId, newDays: sync.currentDays },
     });
 
+    await Promise.all([
+      invalidateUserSummaryCache(userA._id),
+      invalidateUserSummaryCache(userB._id),
+      cacheDelByPrefix('npost:leaderboard:'),
+    ]);
+
     res.status(existing ? 200 : 201).json({
       ok: true,
       created: !existing,
@@ -890,6 +912,8 @@ router.patch(
       type: 'STREAK_UPDATED',
       payload: { type, streakId: id, newDays: parsed.data.currentDays },
     });
+
+    await cacheDelByPrefix('npost:leaderboard:');
 
     res.json({ ok: true });
   })
@@ -1387,6 +1411,7 @@ router.put(
       reason: `Updated ${key}`,
       ip: req.ip,
     });
+    await invalidatePlatformConfigCache();
 
     res.json({ ok: true });
   })
@@ -1534,6 +1559,7 @@ router.put(
       };
     }
 
+    await invalidatePlatformConfigCache();
     res.json({
       ok: true,
       definitions: CONFIG_DEFINITIONS,
@@ -1605,6 +1631,12 @@ router.post(
         isOverridden: nextSnapshot[def.key] !== defaults[def.key],
       };
     }
+
+    await Promise.all([
+      invalidatePlatformConfigCache(),
+      invalidateUserSummaryCache(),
+      cacheDelByPrefix('npost:leaderboard:'),
+    ]);
 
     res.json({
       ok: true,

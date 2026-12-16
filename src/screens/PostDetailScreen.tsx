@@ -7,10 +7,35 @@ import { AppShell } from '../components/layout/AppShell';
 import { PostCard } from '../components/posts/PostCard';
 import { RoleBadge, UserAvatar, VerifiedBadge } from '../components/badges/RoleBadge';
 
+const INITIAL_COMMENT_WINDOW = 20;
+
+function updateCommentLikeTree(
+  list: CommentDTO[],
+  commentId: string,
+  liked: boolean
+): CommentDTO[] {
+  return list.map((c) => {
+    if (c.id === commentId) {
+      return {
+        ...c,
+        isLiked: liked,
+        likesCount: Math.max(0, c.likesCount + (liked ? 1 : -1)),
+      };
+    }
+    if (c.replies && c.replies.length > 0) {
+      return { ...c, replies: updateCommentLikeTree(c.replies, commentId, liked) };
+    }
+    return c;
+  });
+}
+
 export function PostDetailScreen({ postId }: { postId: string }) {
-  const { navigate, showToast } = useNPostStore();
+  const navigate = useNPostStore((s) => s.navigate);
+  const showToast = useNPostStore((s) => s.showToast);
+  const updateCachedPost = useNPostStore((s) => s.updateCachedPost);
   const [post, setPost] = useState<PostDTO | null>(null);
   const [comments, setComments] = useState<CommentDTO[]>([]);
+  const [visibleCommentsCount, setVisibleCommentsCount] = useState(INITIAL_COMMENT_WINDOW);
   const [replyText, setReplyText] = useState('');
   const [replyTo, setReplyTo] = useState<{ id: string; username: string } | null>(null);
   const [loading, setLoading] = useState(true);
@@ -23,17 +48,27 @@ export function PostDetailScreen({ postId }: { postId: string }) {
         `/api/v1/posts/${postId}`
       );
       setPost(res.post ?? null);
+      if (res.post) updateCachedPost(res.post);
       setComments(Array.isArray(res.comments) ? res.comments : []);
+      setVisibleCommentsCount(INITIAL_COMMENT_WINDOW);
     } catch {
       showToast('Post not found.', 'error');
     } finally {
       setLoading(false);
     }
-  }, [postId, showToast]);
+  }, [postId, showToast, updateCachedPost]);
 
   useEffect(() => {
-    loadPost();
+    void loadPost();
   }, [loadPost]);
+
+  const handleUpdatePost = useCallback(
+    (updated: PostDTO) => {
+      setPost(updated);
+      updateCachedPost(updated);
+    },
+    [updateCachedPost]
+  );
 
   const handleSubmitReply = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -55,17 +90,25 @@ export function PostDetailScreen({ postId }: { postId: string }) {
     }
   };
 
-  const toggleCommentLike = async (commentId: string) => {
+  const toggleCommentLike = useCallback(async (comment: CommentDTO) => {
+    const nextLiked = !comment.isLiked;
+    setComments((prev) => updateCommentLikeTree(prev, comment.id, nextLiked));
     try {
-      await apiFetch(`/api/v1/comments/${commentId}/like`, { method: 'POST' });
-      await loadPost();
+      await apiFetch(`/api/v1/comments/${comment.id}/like`, { method: 'POST' });
     } catch {
-      // Ignore
+      setComments((prev) => updateCommentLikeTree(prev, comment.id, comment.isLiked));
     }
-  };
+  }, []);
 
   const renderComment = (c: CommentDTO, depth = 0) => (
-    <div key={c.id} className={depth > 0 ? 'ml-9 mt-3 pl-3 border-l border-white/10' : 'py-3.5 border-b border-white/[0.06]'}>
+    <div
+      key={c.id}
+      className={
+        depth > 0
+          ? 'ml-9 mt-3 pl-3 border-l border-white/10'
+          : 'npost-feed-item py-3.5 border-b border-white/[0.06]'
+      }
+    >
       <div className="flex items-start gap-2.5">
         <button
           type="button"
@@ -103,7 +146,7 @@ export function PostDetailScreen({ postId }: { postId: string }) {
             </button>
             <button
               type="button"
-              onClick={() => toggleCommentLike(c.id)}
+              onClick={() => toggleCommentLike(c)}
               className={`tabular-nums ${c.isLiked ? 'text-rose-400' : 'hover:text-white'}`}
             >
               {c.likesCount} likes
@@ -117,6 +160,8 @@ export function PostDetailScreen({ postId }: { postId: string }) {
     </div>
   );
 
+  const visibleComments = comments.slice(0, visibleCommentsCount);
+
   return (
     <AppShell title="Post" showBack>
       {loading ? (
@@ -125,7 +170,7 @@ export function PostDetailScreen({ postId }: { postId: string }) {
         <div className="p-6 text-sm text-[#A5A0B5]">Post unavailable.</div>
       ) : (
         <div className="pb-24">
-          <PostCard post={post} onUpdate={setPost} />
+          <PostCard post={post} onUpdate={handleUpdatePost} />
 
           <div className="px-4 pt-4">
             <h2 className="text-xs font-semibold tracking-wider uppercase text-[#706B80] mb-2">
@@ -136,7 +181,20 @@ export function PostDetailScreen({ postId }: { postId: string }) {
                 No comments yet. Start the conversation below.
               </p>
             ) : (
-              <div>{comments.map((c) => renderComment(c))}</div>
+              <>
+                <div>{visibleComments.map((c) => renderComment(c))}</div>
+                {comments.length > visibleCommentsCount && (
+                  <div className="py-4 text-center">
+                    <button
+                      type="button"
+                      onClick={() => setVisibleCommentsCount((n) => n + INITIAL_COMMENT_WINDOW)}
+                      className="px-4 py-2 rounded-xl bg-[#181525] border border-white/10 text-xs font-medium text-[#A5A0B5] hover:text-white"
+                    >
+                      Show more comments ({comments.length - visibleCommentsCount} remaining)
+                    </button>
+                  </div>
+                )}
+              </>
             )}
           </div>
 

@@ -1,54 +1,126 @@
-import { useEffect } from 'react';
+import { lazy, Suspense, useEffect } from 'react';
 import { apiFetch, getAuthToken } from './lib/api';
+import { startClientPerfMonitor } from './lib/perfMonitor';
+import { showLocalPushNotification } from './lib/pushNotifications';
 import { useNPostStore } from './stores/useNPostStore';
 import { ConfirmationSheets } from './components/modals/ConfirmationSheets';
-import { HomeScreen } from './screens/HomeScreen';
-import { PostDetailScreen } from './screens/PostDetailScreen';
-import { CreatePostScreen } from './screens/CreatePostScreen';
-import { ExploreScreen } from './screens/ExploreScreen';
-import { ProfileScreen } from './screens/ProfileScreen';
-import { ConnectionsScreen } from './screens/ConnectionsScreen';
-import {
-  CoupleStreakDetailScreen,
-  FriendStreakDetailScreen,
-  GroupStreakDetailScreen,
-} from './screens/StreakDetailScreens';
-import { CreateGroupScreen } from './screens/CreateGroupScreen';
-import { LeaderboardScreen } from './screens/LeaderboardScreen';
-import { WalletScreen } from './screens/WalletScreen';
-import { SendGiftScreen, ShopScreen } from './screens/ShopAndGiftScreens';
-import { PremiumScreen } from './screens/PremiumScreen';
-import { NotificationsScreen } from './screens/NotificationsScreen';
-import { SettingsScreen } from './screens/SettingsScreen';
-import { AdminDashboardView } from './screens/admin/AdminDashboardViews';
-import {
-  AdminModerationView,
-  AdminStreaksView,
-  AdminUsersView,
-} from './screens/admin/AdminOperationsViews';
-import {
-  AdminAnnouncementsView,
-  AdminAuditLogsView,
-  AdminEconomyView,
-  AdminRolesView,
-  AdminSystemSettingsView,
-} from './screens/admin/AdminGovernanceViews';
-import { AdminDeveloperConfigView } from './screens/admin/AdminDeveloperConfigView';
+
+// Route-level code splitting: load non-active screens and admin console on demand
+const HomeScreen = lazy(() => import('./screens/HomeScreen').then((m) => ({ default: m.HomeScreen })));
+const ExploreScreen = lazy(() =>
+  import('./screens/ExploreScreen').then((m) => ({ default: m.ExploreScreen }))
+);
+const CreatePostScreen = lazy(() =>
+  import('./screens/CreatePostScreen').then((m) => ({ default: m.CreatePostScreen }))
+);
+const PostDetailScreen = lazy(() =>
+  import('./screens/PostDetailScreen').then((m) => ({ default: m.PostDetailScreen }))
+);
+const ConnectionsScreen = lazy(() =>
+  import('./screens/ConnectionsScreen').then((m) => ({ default: m.ConnectionsScreen }))
+);
+const CreateGroupScreen = lazy(() =>
+  import('./screens/CreateGroupScreen').then((m) => ({ default: m.CreateGroupScreen }))
+);
+const FriendStreakDetailScreen = lazy(() =>
+  import('./screens/StreakDetailScreens').then((m) => ({ default: m.FriendStreakDetailScreen }))
+);
+const CoupleStreakDetailScreen = lazy(() =>
+  import('./screens/StreakDetailScreens').then((m) => ({ default: m.CoupleStreakDetailScreen }))
+);
+const GroupStreakDetailScreen = lazy(() =>
+  import('./screens/StreakDetailScreens').then((m) => ({ default: m.GroupStreakDetailScreen }))
+);
+const LeaderboardScreen = lazy(() =>
+  import('./screens/LeaderboardScreen').then((m) => ({ default: m.LeaderboardScreen }))
+);
+const ProfileScreen = lazy(() =>
+  import('./screens/ProfileScreen').then((m) => ({ default: m.ProfileScreen }))
+);
+const NotificationsScreen = lazy(() =>
+  import('./screens/NotificationsScreen').then((m) => ({ default: m.NotificationsScreen }))
+);
+const WalletScreen = lazy(() =>
+  import('./screens/WalletScreen').then((m) => ({ default: m.WalletScreen }))
+);
+const ShopScreen = lazy(() =>
+  import('./screens/ShopAndGiftScreens').then((m) => ({ default: m.ShopScreen }))
+);
+const SendGiftScreen = lazy(() =>
+  import('./screens/ShopAndGiftScreens').then((m) => ({ default: m.SendGiftScreen }))
+);
+const PremiumScreen = lazy(() =>
+  import('./screens/PremiumScreen').then((m) => ({ default: m.PremiumScreen }))
+);
+const SettingsScreen = lazy(() =>
+  import('./screens/SettingsScreen').then((m) => ({ default: m.SettingsScreen }))
+);
+
+// Admin & Developer views — never included in regular user initial bundle
+const AdminDashboardView = lazy(() =>
+  import('./screens/admin/AdminDashboardViews').then((m) => ({ default: m.AdminDashboardView }))
+);
+const AdminUsersView = lazy(() =>
+  import('./screens/admin/AdminOperationsViews').then((m) => ({ default: m.AdminUsersView }))
+);
+const AdminModerationView = lazy(() =>
+  import('./screens/admin/AdminOperationsViews').then((m) => ({ default: m.AdminModerationView }))
+);
+const AdminStreaksView = lazy(() =>
+  import('./screens/admin/AdminOperationsViews').then((m) => ({ default: m.AdminStreaksView }))
+);
+const AdminEconomyView = lazy(() =>
+  import('./screens/admin/AdminGovernanceViews').then((m) => ({ default: m.AdminEconomyView }))
+);
+const AdminAnnouncementsView = lazy(() =>
+  import('./screens/admin/AdminGovernanceViews').then((m) => ({
+    default: m.AdminAnnouncementsView,
+  }))
+);
+const AdminRolesView = lazy(() =>
+  import('./screens/admin/AdminGovernanceViews').then((m) => ({ default: m.AdminRolesView }))
+);
+const AdminAuditLogsView = lazy(() =>
+  import('./screens/admin/AdminGovernanceViews').then((m) => ({ default: m.AdminAuditLogsView }))
+);
+const AdminSystemSettingsView = lazy(() =>
+  import('./screens/admin/AdminGovernanceViews').then((m) => ({
+    default: m.AdminSystemSettingsView,
+  }))
+);
+const AdminDeveloperConfigView = lazy(() =>
+  import('./screens/admin/AdminDeveloperConfigView').then((m) => ({
+    default: m.AdminDeveloperConfigView,
+  }))
+);
+
+function RouteLoadingFallback() {
+  return (
+    <div className="min-h-dvh bg-[#09080F] text-white flex flex-col items-center justify-center p-6">
+      <div className="w-full max-w-md space-y-3">
+        <div className="h-10 rounded-xl bg-[#181525] animate-pulse" />
+        <div className="h-28 rounded-2xl bg-[#181525] animate-pulse" />
+        <div className="h-28 rounded-2xl bg-[#181525] animate-pulse" />
+      </div>
+    </div>
+  );
+}
 
 export default function App() {
-  const {
-    bootAuth,
-    currentUser,
-    isBooting,
-    authError,
-    previewDisabled,
-    botUsername,
-    route,
-    navigate,
-    setUnreadNotifications,
-  } = useNPostStore();
+  const bootAuth = useNPostStore((s) => s.bootAuth);
+  const currentUserId = useNPostStore((s) => s.currentUser?.id ?? null);
+  const isBooting = useNPostStore((s) => s.isBooting);
+  const authError = useNPostStore((s) => s.authError);
+  const previewDisabled = useNPostStore((s) => s.previewDisabled);
+  const botUsername = useNPostStore((s) => s.botUsername);
+  const route = useNPostStore((s) => s.route);
+  const navigate = useNPostStore((s) => s.navigate);
+  const setUnreadNotifications = useNPostStore((s) => s.setUnreadNotifications);
 
   useEffect(() => {
+    startClientPerfMonitor();
+    // Preload HomeScreen chunk in parallel while Telegram auth completes
+    void import('./screens/HomeScreen');
     bootAuth();
   }, [bootAuth]);
 
@@ -62,19 +134,40 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (isBooting || !currentUser?.id) return;
+    if (isBooting || !currentUserId) return;
     let ws: WebSocket | null = null;
     try {
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       ws = new WebSocket(`${proto}//${window.location.host}/ws`);
       ws.onopen = () => {
-        ws?.send(JSON.stringify({ type: 'PRESENCE_HELLO', userId: currentUser.id }));
+        ws?.send(JSON.stringify({ type: 'PRESENCE_HELLO', userId: currentUserId }));
       };
       ws.onmessage = (evt) => {
         try {
-          const msg = JSON.parse(evt.data) as { type: string };
+          const msg = JSON.parse(evt.data) as {
+            type: string;
+            payload?: {
+              userId?: string;
+              notificationId?: string;
+              title?: string;
+              body?: string;
+              targetRoute?: string | null;
+            };
+          };
           if (msg.type === 'NOTIFICATION_NEW') {
+            if (msg.payload?.userId && msg.payload.userId !== currentUserId) {
+              return;
+            }
             setUnreadNotifications(useNPostStore.getState().unreadNotifications + 1);
+            if (msg.payload?.title && msg.payload?.body) {
+              void showLocalPushNotification({
+                title: msg.payload.title,
+                body: msg.payload.body,
+                targetRoute: msg.payload.targetRoute,
+                tag: msg.payload.notificationId || 'npost-push',
+                onClickNavigate: (target) => useNPostStore.getState().navigate(target),
+              });
+            }
           }
         } catch {
           // Ignore malformed websocket frames
@@ -96,10 +189,10 @@ export default function App() {
       }
       ws?.close();
     };
-  }, [isBooting, currentUser?.id, setUnreadNotifications]);
+  }, [isBooting, currentUserId, setUnreadNotifications]);
 
   useEffect(() => {
-    if (isBooting || !currentUser?.id) return;
+    if (isBooting || !currentUserId) return;
 
     const pingOnline = () => {
       apiFetch('/api/v1/auth/presence', {
@@ -149,7 +242,7 @@ export default function App() {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       pingOffline();
     };
-  }, [isBooting, currentUser?.id]);
+  }, [isBooting, currentUserId]);
 
   if (isBooting) {
     return (
@@ -266,7 +359,7 @@ export default function App() {
 
   return (
     <>
-      {renderRoute()}
+      <Suspense fallback={<RouteLoadingFallback />}>{renderRoute()}</Suspense>
       <ConfirmationSheets />
     </>
   );

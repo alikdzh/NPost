@@ -2,7 +2,38 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
-import type { CollectionLike, CursorLike } from './types';
+import type { CollectionLike, CursorLike, FindQueryOptions } from './types';
+
+function applyProjection<T extends Record<string, unknown>>(
+  doc: T,
+  projection?: Record<string, 0 | 1>
+): T {
+  if (!projection) return doc;
+  const entries = Object.entries(projection);
+  if (entries.length === 0) return doc;
+
+  const hasIncludes = entries.some(([k, v]) => k !== '_id' && v === 1);
+  if (hasIncludes) {
+    const out: Record<string, unknown> = {};
+    if (projection._id !== 0 && '_id' in doc) {
+      out._id = doc._id;
+    }
+    for (const [key, flag] of entries) {
+      if (flag === 1 && key in doc) {
+        out[key] = doc[key];
+      }
+    }
+    return out as T;
+  }
+
+  const out: Record<string, unknown> = { ...doc };
+  for (const [key, flag] of entries) {
+    if (flag === 0) {
+      delete out[key];
+    }
+  }
+  return out as T;
+}
 
 const require = createRequire(import.meta.url);
 
@@ -176,12 +207,16 @@ export class SqliteCompatCollection<T extends { _id: string }> implements Collec
     return out;
   }
 
-  async findOne(filter: Record<string, unknown>): Promise<T | null> {
+  async findOne(filter: Record<string, unknown>, options?: FindQueryOptions): Promise<T | null> {
     const items = this.readAllRows(filter);
-    return items[0] ?? null;
+    const first = items[0];
+    if (!first) return null;
+    return options?.projection
+      ? (applyProjection(first as unknown as Record<string, unknown>, options.projection) as T)
+      : first;
   }
 
-  find(filter: Record<string, unknown> = {}): CursorLike<T> {
+  find(filter: Record<string, unknown> = {}, options?: FindQueryOptions): CursorLike<T> {
     let sortSpec: Record<string, 1 | -1> | null = null;
     let limitCount: number | null = null;
     const readAll = () => this.readAllRows(filter);
@@ -212,6 +247,15 @@ export class SqliteCompatCollection<T extends { _id: string }> implements Collec
         }
         if (limitCount !== null) {
           items = items.slice(0, Math.max(0, limitCount));
+        }
+        if (options?.projection) {
+          return items.map(
+            (item) =>
+              applyProjection(
+                item as unknown as Record<string, unknown>,
+                options.projection
+              ) as T
+          );
         }
         return items;
       },

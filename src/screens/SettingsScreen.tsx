@@ -2,6 +2,12 @@ import { useEffect, useMemo, useState } from 'react';
 import { AtSign, BellRing, Check, ChevronRight, Clock, Crown, Shield, Wallet } from 'lucide-react';
 import type { UserProfileDTO, UserSettingsDTO } from '../shared/types';
 import { apiFetch } from '../lib/api';
+import {
+  getBrowserNotificationPermission,
+  requestBrowserNotificationPermission,
+  showLocalPushNotification,
+  type BrowserPushPermission,
+} from '../lib/pushNotifications';
 import { useNPostStore } from '../stores/useNPostStore';
 import { AppShell } from '../components/layout/AppShell';
 import { RoleBadge, UserAvatar } from '../components/badges/RoleBadge';
@@ -51,6 +57,9 @@ export function SettingsScreen() {
   const [usernameInput, setUsernameInput] = useState(currentUser?.username || '');
   const [savingUsername, setSavingUsername] = useState(false);
   const [testingReminder, setTestingReminder] = useState(false);
+  const [pushPermission, setPushPermission] = useState<BrowserPushPermission>(() =>
+    getBrowserNotificationPermission()
+  );
 
   const browserTz = useMemo(() => getBrowserTimeZone(), []);
 
@@ -108,14 +117,44 @@ export function SettingsScreen() {
     }
   };
 
+  const handleEnableBrowserPush = async () => {
+    const next = await requestBrowserNotificationPermission();
+    setPushPermission(next);
+    if (next === 'granted') {
+      showToast('Browser push notifications enabled!', 'success');
+    } else if (next === 'denied') {
+      showToast('Browser notifications blocked. Allow them in your browser site settings.', 'info');
+    }
+  };
+
   const handleTestReminder = async () => {
     if (testingReminder) return;
     setTestingReminder(true);
     try {
-      const res = await apiFetch<{ ok: boolean; botDelivered: boolean; botError?: string }>(
-        '/api/v1/settings/test-streak-reminder',
-        { method: 'POST' }
-      );
+      let perm = pushPermission;
+      if (perm === 'default') {
+        perm = await requestBrowserNotificationPermission();
+        setPushPermission(perm);
+      }
+      const res = await apiFetch<{
+        ok: boolean;
+        botDelivered: boolean;
+        botError?: string;
+        title?: string;
+        body?: string;
+        targetRoute?: string;
+      }>('/api/v1/settings/test-streak-reminder', { method: 'POST' });
+
+      if (perm === 'granted' && res.title && res.body) {
+        void showLocalPushNotification({
+          title: res.title,
+          body: res.body,
+          targetRoute: res.targetRoute || '/streak',
+          tag: 'npost-test-reminder',
+          onClickNavigate: (r) => navigate(r),
+        });
+      }
+
       if (res.botDelivered) {
         showToast('Test reminder sent to Notifications & Telegram Bot!', 'success');
       } else if (res.botError) {
@@ -386,14 +425,18 @@ export function SettingsScreen() {
                     type="checkbox"
                     aria-label="Enable daily streak reminder"
                     checked={settings.streakReminderEnabled}
-                    onChange={(e) =>
-                      updateSetting({
-                        streakReminderEnabled: e.target.checked,
+                    onChange={(e) => {
+                      const enabled = e.target.checked;
+                      if (enabled && pushPermission === 'default') {
+                        void requestBrowserNotificationPermission().then(setPushPermission);
+                      }
+                      void updateSetting({
+                        streakReminderEnabled: enabled,
                         ...(settings.timezone === 'UTC' && browserTz !== 'UTC'
                           ? { timezone: browserTz }
                           : {}),
-                      })
-                    }
+                      });
+                    }}
                     className="w-4 h-4 accent-[#8B35F5] shrink-0"
                   />
                 </label>
@@ -464,6 +507,29 @@ export function SettingsScreen() {
                       </button>
                     </div>
                   </div>
+
+                  {pushPermission !== 'unsupported' && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/[0.06]">
+                      <span className="text-xs text-[#A5A0B5]">Browser Push Alerts</span>
+                      {pushPermission === 'granted' ? (
+                        <span className="text-[11px] font-medium text-[#34D399]">Allowed</span>
+                      ) : pushPermission === 'denied' ? (
+                        <span className="text-[11px] text-[#706B80]">Blocked in browser</span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={handleEnableBrowserPush}
+                          className="px-2.5 py-1.5 rounded-lg bg-[#8B35F5]/20 hover:bg-[#8B35F5]/30 border border-[#B14AFF]/40 text-[11px] font-semibold text-[#D4A6FF]"
+                        >
+                          Allow Push
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  <p className="text-[11px] text-[#706B80] leading-relaxed pt-1 border-t border-white/[0.06]">
+                    Includes a final-hour Telegram bot & push warning at 23:00 before midnight if any active streak is still unchecked.
+                  </p>
                 </div>
               </div>
 

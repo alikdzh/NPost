@@ -14,10 +14,12 @@ import { signSessionToken, verifySessionToken, verifyTelegramInitData } from './
 import {
   computeAdminStreakSync,
   computeDayGap,
+  computeTimeRemainingBeforeMidnight,
   evaluateGroupCheckIn,
   evaluateManualStreakFreeze,
   evaluateMissedDayProtection,
   evaluatePairCheckIn,
+  evaluateStreakReminderStages,
   getLocalClockParts,
   getLocalDayKey,
   getPreviousDayKey,
@@ -44,6 +46,7 @@ import {
 import {
   buildFollowedNewPostNotificationContent,
   buildPartnerCheckInNotificationContent,
+  buildStreakReminderNotificationContent,
   buildTelegramNotificationPayload,
   filterFollowerNotificationRecipients,
   getPublicAppBaseUrl,
@@ -66,6 +69,24 @@ import {
   POST_IMAGE_COMPRESSION_PASSES,
   validatePostImageInput,
 } from '../../lib/postImageCompressionRules';
+import {
+  cacheDelByPrefix,
+  cacheGet,
+  cacheGetOrSet,
+  cacheSet,
+  clearCacheForTests,
+  getCacheStats,
+} from './cache';
+import {
+  computePercentile,
+  getPerformanceSnapshot,
+  normalizeMetricsRoute,
+  recordApiLatency,
+  recordClientVitals,
+  recordDbLatency,
+  resetPerformanceMetricsForTests,
+  summarizeLatencySamples,
+} from './perfMetrics';
 
 function buildSignedInitData(
   userObj: Record<string, unknown>,
@@ -987,6 +1008,168 @@ test('Post image compression rules accept large static photos, guard SVG/GIF lim
 
   assert.equal(formatBytesCompact(512_000), '500 KB');
   assert.equal(formatBytesCompact(2_621_440), '2.5 MB');
+});
+
+test('Two-tier cache handles TTL, hit/miss accounting, prefix invalidation, and loader deduplication', async () => {
+  clearCacheForTests();
+  assert.equal(await cacheGet('missing:key'), null);
+
+  await cacheSet('npost:leaderboard:global:v1', [{ id: 'u1' }], 30);
+  await cacheSet('npost:leaderboard:weekly:v1', [{ id: 'u2' }], 30);
+  await cacheSet('npost:user_summary:u1', { username: 'nadia' }, 30);
+
+  const hit = await cacheGet<Array<{ id: string }>>('npost:leaderboard:global:v1');
+  assert.deepEqual(hit, [{ id: 'u1' }]);
+
+  let loaderCalls = 0;
+  const loaded1 = await cacheGetOrSet('npost:config:v1', 30, async () => {
+    loaderCalls += 1;
+    return { starter_coins: 5 };
+  });
+  const loaded2 = await cacheGetOrSet('npost:config:v1', 30, async () => {
+    loaderCalls += 1;
+    return { starter_coins: 99 };
+  });
+  assert.equal(loaderCalls, 1);
+  assert.deepEqual(loaded1, { starter_coins: 5 });
+  assert.deepEqual(loaded2, { starter_coins: 5 });
+
+  await cacheDelByPrefix('npost:leaderboard:');
+  assert.equal(await cacheGet('npost:leaderboard:global:v1'), null);
+  assert.equal(await cacheGet('npost:leaderboard:weekly:v1'), null);
+  assert.deepEqual(await cacheGet('npost:user_summary:u1'), { username: 'nadia' });
+
+  const stats = getCacheStats();
+  assert.equal(stats.backend, 'memory-lru');
+  assert.ok(stats.hits >= 2);
+  assert.ok(stats.misses >= 4);
+  clearCacheForTests();
+});
+
+test('Performance metrics calculate p50/p95/p99 percentiles, normalize dynamic routes, and track Web Vitals', () => {
+  resetPerformanceMetricsForTests();
+  const sample = Array.from({ length: 100 }, (_, i) => i + 1);
+  assert.equal(computePercentile(sample, 50), 50);
+  assert.equal(computePercentile(sample, 95), 95);
+  assert.equal(computePercentile(sample, 99), 99);
+
+  const summary = summarizeLatencySamples([10, 20, 30, 40, 200]);
+  assert.equal(summary.count, 5);
+  assert.equal(summary.p50Ms, 30);
+  assert.equal(summary.maxMs, 200);
+
+  assert.equal(normalizeMetricsRoute('GET', '/api/v1/posts/p_abc123?feed=for_you'), 'GET /api/v1/posts/:id');
+  assert.equal(normalizeMetricsRoute('GET', '/api/v1/profiles/nadiaanindya'), 'GET /api/v1/profiles/:username');
+  assert.equal(normalizeMetricsRoute('GET', '/api/v1/media/med_123456abcd'), 'GET /api/v1/media/:mediaId');
+
+  recordApiLatency('GET', '/api/v1/posts', 14.5, 200);
+  recordApiLatency('GET', '/api/v1/posts', 22.0, 200);
+  recordApiLatency('POST', '/api/v1/posts', 48.0, 500);
+  recordDbLatency(4.2);
+  recordDbLatency(125.0);
+  recordClientVitals({ route: '/home', lcpMs: 820, inpMs: 32, cls: 0.01, ttfbMs: 42 });
+
+  const snap = getPerformanceSnapshot();
+  assert.equal(snap.api.totalRequests, 3);
+  assert.equal(snap.api.totalErrors, 1);
+  assert.equal(snap.database.totalQueries, 2);
+  assert.equal(snap.database.slowQueries, 1);
+  assert.equal(snap.webVitals.sampleCount, 1);
+  assert.equal(snap.webVitals.lcp.p50Ms, 820);
+  assert.equal(snap.webVitals.avgCls, 0.01);
+  resetPerformanceMetricsForTests();
+});
+
+test('Pre-midnight reminder stages, countdown formatting, and 1-tap Telegram check-in buttons work accurately', () => {
+  // 20:05 Asia/Jakarta (13:05 UTC) -> 3h 55m remaining, Stage 1 DAILY
+  const eveningUtc = new Date('2026-12-15T13:05:00.000Z');
+  const remEvening = computeTimeRemainingBeforeMidnight(eveningUtc, 'Asia/Jakarta');
+  assert.equal(remEvening.minutesRemaining, 235);
+  assert.equal(remEvening.labelEn, '3h 55m');
+  assert.equal(remEvening.labelId, '3 jam 55 menit');
+
+  const stageDaily = evaluateStreakReminderStages({
+    now: eveningUtc,
+    timeZone: 'Asia/Jakarta',
+    reminderEnabled: true,
+    reminderTime: '20:00',
+    lastReminderDayKey: null,
+    lastMidnightWarningDayKey: null,
+    pendingStreaksCount: 2,
+  });
+  assert.equal(stageDaily.stage, 'DAILY');
+
+  // 23:25 Asia/Jakarta (16:25 UTC) -> 35m remaining, Stage 2 MIDNIGHT_URGENT fires even after DAILY ran at 20:05
+  const preMidnightUtc = new Date('2026-12-15T16:25:00.000Z');
+  const stageUrgent = evaluateStreakReminderStages({
+    now: preMidnightUtc,
+    timeZone: 'Asia/Jakarta',
+    reminderEnabled: true,
+    reminderTime: '20:00',
+    lastReminderDayKey: '2026-12-15',
+    lastMidnightWarningDayKey: null,
+    pendingStreaksCount: 1,
+  });
+  assert.equal(stageUrgent.stage, 'MIDNIGHT_URGENT');
+  assert.equal(stageUrgent.timeRemainingLabelEn, '35 minutes');
+
+  // Once MIDNIGHT_URGENT has fired today, do not duplicate
+  const stageUrgentDone = evaluateStreakReminderStages({
+    now: preMidnightUtc,
+    timeZone: 'Asia/Jakarta',
+    reminderEnabled: true,
+    reminderTime: '20:00',
+    lastReminderDayKey: '2026-12-15',
+    lastMidnightWarningDayKey: '2026-12-15',
+    pendingStreaksCount: 1,
+  });
+  assert.equal(stageUrgentDone.stage, 'NONE');
+
+  // If user configured a late reminder >= 22:45 and DAILY already fired today, suppress redundant Stage 2 ping
+  const stageLateAvoidDup = evaluateStreakReminderStages({
+    now: preMidnightUtc,
+    timeZone: 'Asia/Jakarta',
+    reminderEnabled: true,
+    reminderTime: '22:50',
+    lastReminderDayKey: '2026-12-15',
+    lastMidnightWarningDayKey: null,
+    pendingStreaksCount: 1,
+  });
+  assert.equal(stageLateAvoidDup.stage, 'NONE');
+
+  // Copy formatting includes streak names & countdown
+  const copy = buildStreakReminderNotificationContent({
+    stage: 'MIDNIGHT_URGENT',
+    language: 'id',
+    pendingCount: 3,
+    timeRemainingLabel: stageUrgent.timeRemainingLabelId,
+    streakLabels: ['Alya', 'Morning Builders', 'Raka'],
+  });
+  assert.equal(copy.type, 'STREAK_MIDNIGHT_URGENT');
+  assert.ok(copy.title.includes('35 menit lagi'));
+  assert.ok(copy.body.includes('Alya, Morning Builders +1'));
+
+  // Telegram payload attaches ⏰ icon and 1-tap Check-In Now button
+  const prevAppUrl = process.env.APP_URL;
+  process.env.APP_URL = 'http://localhost:3000';
+  const dmPayload = buildTelegramNotificationPayload(
+    {
+      category: 'STREAK',
+      type: copy.type,
+      title: copy.title,
+      body: copy.body,
+      invitationId: null,
+      invitationType: null,
+      targetRoute: '/streak',
+    },
+    '99887766'
+  );
+  assert.ok(String(dmPayload.text).startsWith('⏰'));
+  const markup = dmPayload.reply_markup as {
+    inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+  };
+  assert.equal(markup.inline_keyboard[0][0].callback_data, 'cmd:checkin');
+  process.env.APP_URL = prevAppUrl;
 });
 
 

@@ -3,7 +3,10 @@ import { AlertTriangle, CheckCircle2, Flame, Sparkles } from 'lucide-react';
 import { useNPostStore } from '../../stores/useNPostStore';
 
 export function ConfirmationSheets() {
-  const { modal, openModal, navigate, toast } = useNPostStore();
+  const modal = useNPostStore((s) => s.modal);
+  const openModal = useNPostStore((s) => s.openModal);
+  const navigate = useNPostStore((s) => s.navigate);
+  const toast = useNPostStore((s) => s.toast);
   const [busy, setBusy] = useState(false);
 
   const close = () => openModal(null);

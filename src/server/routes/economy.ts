@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
 import { getCollections, isDuplicateKeyError } from '../db/database';
-import { getPublicUserSummary } from '../db/queries';
+import { getPublicUserSummariesBatch, invalidateUserSummaryCache } from '../db/queries';
 import {
   calculatePremiumExpiry,
   evaluateGiftTransfer,
@@ -600,6 +600,7 @@ router.post(
       }),
     ]);
 
+    await invalidateUserSummaryCache(userId);
     res.json({ ok: true, plan: parsed.data.plan, expiresAt: newExpiry });
   })
 );
@@ -631,33 +632,34 @@ router.get(
     const rows = await db.notifications.find(filter).sort({ createdAt: -1 }).limit(40).toArray();
 
     const invIds = rows.map((r) => r.invitationId).filter((id): id is string => Boolean(id));
-    const invitations =
+    const actorIds = rows.map((r) => r.actorId).filter((id): id is string => Boolean(id));
+    const [invitations, actorMap] = await Promise.all([
       invIds.length > 0
-        ? await db.streak_invitations.find({ _id: { $in: invIds } }).toArray()
-        : [];
+        ? db.streak_invitations.find({ _id: { $in: invIds } }).toArray()
+        : Promise.resolve([]),
+      getPublicUserSummariesBatch(actorIds),
+    ]);
     const invStatusMap = new Map(invitations.map((i) => [i._id, i.status]));
 
-    const notifications: NotificationDTO[] = await Promise.all(
-      rows.map(async (r) => ({
-        id: r._id,
-        category: r.category,
-        type: r.type,
-        actor: r.actorId ? await getPublicUserSummary(r.actorId) : null,
-        title: r.title,
-        body: r.body,
-        actionRequired:
-          r.invitationId && r.invitationType
-            ? {
-                invitationId: r.invitationId,
-                invitationType: r.invitationType,
-                status: invStatusMap.get(r.invitationId) ?? 'PENDING',
-              }
-            : null,
-        targetRoute: r.targetRoute,
-        isRead: r.isRead,
-        createdAt: r.createdAt,
-      }))
-    );
+    const notifications: NotificationDTO[] = rows.map((r) => ({
+      id: r._id,
+      category: r.category,
+      type: r.type,
+      actor: r.actorId ? (actorMap.get(r.actorId) ?? null) : null,
+      title: r.title,
+      body: r.body,
+      actionRequired:
+        r.invitationId && r.invitationType
+          ? {
+              invitationId: r.invitationId,
+              invitationType: r.invitationType,
+              status: invStatusMap.get(r.invitationId) ?? 'PENDING',
+            }
+          : null,
+      targetRoute: r.targetRoute,
+      isRead: r.isRead,
+      createdAt: r.createdAt,
+    }));
 
     const unreadCount = notifications.filter((n) => !n.isRead).length;
     res.json({ notifications, unreadCount });
@@ -832,12 +834,18 @@ router.post(
 
     const reminderTime = settings?.streakReminderTime || '20:00';
     const tz = user.timezone || 'UTC';
+    const isId = (settings?.language || 'en') === 'id';
+    const title = isId ? 'Tes Pengingat Streak 🔥' : 'Test Streak Reminder 🔥';
+    const body = isId
+      ? `Pengingat harian aktif pukul ${reminderTime} (${tz}) + peringatan otomatis pukul 23:00 sebelum tengah malam.`
+      : `Daily streak push set for ${reminderTime} (${tz}), plus an automatic 23:00 last-chance alert before midnight.`;
+
     const notif = await dispatchNotification({
       userId,
       category: 'STREAK',
       type: 'STREAK_DAILY_REMINDER',
-      title: 'Test Streak Reminder 🔥',
-      body: `Daily streak push reminders are set for ${reminderTime} (${tz}).`,
+      title,
+      body,
       targetRoute: '/streak',
     });
 
@@ -850,7 +858,7 @@ router.post(
       botError = dm.error;
     }
 
-    res.json({ ok: true, botDelivered, botError });
+    res.json({ ok: true, botDelivered, botError, title, body, targetRoute: '/streak' });
   })
 );
 

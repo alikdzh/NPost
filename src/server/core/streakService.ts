@@ -8,6 +8,7 @@ import {
   getNextMilestone,
 } from './streakRules';
 import { getPlatformConfig } from './platformConfig';
+import { cacheDelByPrefix } from './cache';
 import {
   buildPartnerCheckInNotificationContent,
   dispatchNotification,
@@ -204,6 +205,9 @@ export async function performStreakCheckIn(params: {
       protectedByFreeze: evalRes.protectedByFreeze,
     };
     realtimeHub.broadcast({ type: 'STREAK_UPDATED', payload: { type, streakId, ...outcome } });
+    if (evalRes.streakAdvanced) {
+      void cacheDelByPrefix('npost:leaderboard:').catch(() => undefined);
+    }
 
     if (partnerId && partnerId !== userId) {
       const actorName = actorUser?.displayName || actorUser?.username || 'Your partner';
@@ -343,6 +347,9 @@ export async function performStreakCheckIn(params: {
     protectedByFreeze: evalGroup.protectedByFreeze,
   };
   realtimeHub.broadcast({ type: 'STREAK_UPDATED', payload: { type, streakId, ...outcome } });
+  if (evalGroup.streakAdvanced) {
+    void cacheDelByPrefix('npost:leaderboard:').catch(() => undefined);
+  }
 
   const members = await db.group_members.find({ groupId: streakId }).toArray();
   const otherMemberIds = Array.from(

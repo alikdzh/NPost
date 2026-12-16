@@ -12,7 +12,9 @@ interface SuggestedPerson extends PublicUserSummary {
 }
 
 export function ExploreScreen() {
-  const { navigate, route, showToast } = useNPostStore();
+  const navigate = useNPostStore((s) => s.navigate);
+  const route = useNPostStore((s) => s.route);
+  const showToast = useNPostStore((s) => s.showToast);
   const initialQuery = new URLSearchParams(route.split('?')[1] || '').get('q') || '';
   const [query, setQuery] = useState(initialQuery);
   const [topics, setTopics] = useState<{ rank: string; tag: string; postsLabel: string }[]>([]);
@@ -43,19 +45,26 @@ export function ExploreScreen() {
     return () => clearTimeout(timer);
   }, [query, loadExplore]);
 
-  const toggleFollow = async (person: SuggestedPerson) => {
-    setPeople((prev) =>
-      prev.map((p) => (p.id === person.id ? { ...p, isFollowing: !p.isFollowing } : p))
-    );
-    try {
-      await apiFetch(`/api/v1/follows/${person.id}`, { method: 'POST' });
-    } catch {
+  const toggleFollow = useCallback(
+    async (person: SuggestedPerson) => {
       setPeople((prev) =>
-        prev.map((p) => (p.id === person.id ? { ...p, isFollowing: person.isFollowing } : p))
+        prev.map((p) => (p.id === person.id ? { ...p, isFollowing: !p.isFollowing } : p))
       );
-      showToast('Failed to update follow status.', 'error');
-    }
-  };
+      try {
+        await apiFetch(`/api/v1/follows/${person.id}`, { method: 'POST' });
+      } catch {
+        setPeople((prev) =>
+          prev.map((p) => (p.id === person.id ? { ...p, isFollowing: person.isFollowing } : p))
+        );
+        showToast('Failed to update follow status.', 'error');
+      }
+    },
+    [showToast]
+  );
+
+  const handleUpdateMatchingPost = useCallback((upd: PostDTO) => {
+    setMatchingPosts((prev) => prev.map((x) => (x.id === upd.id ? upd : x)));
+  }, []);
 
   return (
     <AppShell title="Explore">
@@ -176,13 +185,7 @@ export function ExploreScreen() {
                 <p className="p-4 text-sm text-[#706B80]">No posts matched “{query}”.</p>
               ) : (
                 matchingPosts.map((p) => (
-                  <PostCard
-                    key={p.id}
-                    post={p}
-                    onUpdate={(upd) =>
-                      setMatchingPosts((prev) => prev.map((x) => (x.id === upd.id ? upd : x)))
-                    }
-                  />
+                  <PostCard key={p.id} post={p} onUpdate={handleUpdateMatchingPost} />
                 ))
               )}
             </div>

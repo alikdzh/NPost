@@ -10,7 +10,7 @@ interface PostPngModalProps {
 }
 
 export function PostPngModal({ post, onClose }: PostPngModalProps) {
-  const { showToast } = useNPostStore();
+  const showToast = useNPostStore((s) => s.showToast);
   const [includeStats, setIncludeStats] = useState(false);
   const [rendering, setRendering] = useState(false);
   const [result, setResult] = useState<PostPngExportResult | null>(null);
@@ -106,7 +106,7 @@ export function PostPngModal({ post, onClose }: PostPngModalProps) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
+      className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label="Export post card as PNG"

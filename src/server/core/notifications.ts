@@ -82,6 +82,9 @@ export function isBotNotificationAllowed(
 }
 
 function resolveNotificationEmoji(type: string, category: NotificationDoc['category']): string {
+  if (type === 'STREAK_MIDNIGHT_URGENT') {
+    return '⏰';
+  }
   if (
     type === 'STREAK_INVITE' ||
     type === 'GROUP_REMINDER' ||
@@ -207,6 +210,46 @@ export function buildFollowedNewPostNotificationContent(params: {
   };
 }
 
+export function buildStreakReminderNotificationContent(params: {
+  stage: 'DAILY' | 'MIDNIGHT_URGENT';
+  language?: 'en' | 'id';
+  pendingCount: number;
+  timeRemainingLabel: string;
+  streakLabels?: string[];
+}): { type: 'STREAK_DAILY_REMINDER' | 'STREAK_MIDNIGHT_URGENT'; title: string; body: string } {
+  const isId = params.language === 'id';
+  const count = Math.max(1, params.pendingCount);
+  const cleanedLabels = (params.streakLabels || []).map((s) => s.trim()).filter(Boolean);
+  const shown = cleanedLabels.slice(0, 2);
+  const extraCount = cleanedLabels.length - shown.length;
+  const namesSummary =
+    shown.length > 0
+      ? extraCount > 0
+        ? ` (${shown.join(', ')} +${extraCount})`
+        : ` (${shown.join(', ')})`
+      : '';
+
+  if (params.stage === 'MIDNIGHT_URGENT') {
+    return {
+      type: 'STREAK_MIDNIGHT_URGENT',
+      title: isId
+        ? `Kesempatan Terakhir Sebelum Tengah Malam (${params.timeRemainingLabel} lagi)`
+        : `Last Chance Before Midnight (${params.timeRemainingLabel} left)`,
+      body: isId
+        ? `${count} streak aktif${namesSummary} belum check-in hari ini. Check-in sekarang sebelum hari berganti agar streak tidak putus!`
+        : `${count} active ${count === 1 ? 'streak' : 'streaks'}${namesSummary} still need a check-in today. Lock it in now before midnight resets your streak!`,
+    };
+  }
+
+  return {
+    type: 'STREAK_DAILY_REMINDER',
+    title: isId ? 'Pengingat Streak Harian' : 'Daily Streak Reminder',
+    body: isId
+      ? `Kamu masih punya ${count} streak aktif${namesSummary} yang belum check-in (${params.timeRemainingLabel} sebelum tengah malam). Tap Check-In atau ketik /checkin!`
+      : `You have ${count} active ${count === 1 ? 'streak' : 'streaks'}${namesSummary} waiting today (${params.timeRemainingLabel} before midnight). Tap Check-In or send /checkin!`,
+  };
+}
+
 export function buildTelegramNotificationPayload(
   notif: Pick<
     NotificationDoc,
@@ -225,6 +268,9 @@ export function buildTelegramNotificationPayload(
       { text: '✅ Accept', callback_data: `invite:accept:${notif.invitationId}` },
       { text: '❌ Decline', callback_data: `invite:decline:${notif.invitationId}` },
     ]);
+  }
+  if (notif.type === 'STREAK_DAILY_REMINDER' || notif.type === 'STREAK_MIDNIGHT_URGENT') {
+    inlineKeyboard.push([{ text: '✅ Check-In Now', callback_data: 'cmd:checkin' }]);
   }
 
   const routeUrl = getMiniAppPublicUrl(notif.targetRoute || '/notifications');
@@ -406,8 +452,25 @@ export async function dispatchNotification(
   };
 
   await db.notifications.insertOne(doc);
-  realtimeHub.broadcast({ type: 'NOTIFICATION_NEW', payload: { userId: doc.userId } });
-  await deliverTelegramNotificationsForOfflineUsers([doc]).catch(() => undefined);
+  realtimeHub.sendToUser(doc.userId, {
+    type: 'NOTIFICATION_NEW',
+    payload: {
+      userId: doc.userId,
+      notificationId: doc._id,
+      category: doc.category,
+      type: doc.type,
+      title: doc.title,
+      body: doc.body,
+      targetRoute: doc.targetRoute,
+    },
+  });
+
+  const deliveryPromise = deliverTelegramNotificationsForOfflineUsers([doc]).catch(() => undefined);
+  if (process.env.VERCEL) {
+    await deliveryPromise;
+  } else {
+    void deliveryPromise;
+  }
   return doc;
 }
 
@@ -434,8 +497,25 @@ export async function dispatchNotificationsBatch(
 
   await db.notifications.insertMany(docs);
   for (const doc of docs) {
-    realtimeHub.broadcast({ type: 'NOTIFICATION_NEW', payload: { userId: doc.userId } });
+    realtimeHub.sendToUser(doc.userId, {
+      type: 'NOTIFICATION_NEW',
+      payload: {
+        userId: doc.userId,
+        notificationId: doc._id,
+        category: doc.category,
+        type: doc.type,
+        title: doc.title,
+        body: doc.body,
+        targetRoute: doc.targetRoute,
+      },
+    });
   }
-  await deliverTelegramNotificationsForOfflineUsers(docs).catch(() => undefined);
+
+  const deliveryPromise = deliverTelegramNotificationsForOfflineUsers(docs).catch(() => undefined);
+  if (process.env.VERCEL) {
+    await deliveryPromise;
+  } else {
+    void deliveryPromise;
+  }
   return docs;
 }

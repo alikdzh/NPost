@@ -418,6 +418,135 @@ export function getLocalClockParts(
   }
 }
 
+export function computeTimeRemainingBeforeMidnight(
+  date: Date,
+  timeZone: string = 'UTC'
+): {
+  minutesRemaining: number;
+  hoursRemaining: number;
+  remainderMinutes: number;
+  labelEn: string;
+  labelId: string;
+} {
+  const clock = getLocalClockParts(date, timeZone || 'UTC');
+  const minutesRemaining = Math.max(1, 24 * 60 - clock.minutesSinceMidnight);
+  const hoursRemaining = Math.floor(minutesRemaining / 60);
+  const remainderMinutes = minutesRemaining % 60;
+
+  let labelEn: string;
+  let labelId: string;
+  if (hoursRemaining > 0 && remainderMinutes > 0) {
+    labelEn = `${hoursRemaining}h ${remainderMinutes}m`;
+    labelId = `${hoursRemaining} jam ${remainderMinutes} menit`;
+  } else if (hoursRemaining > 0) {
+    labelEn = `${hoursRemaining} hour${hoursRemaining === 1 ? '' : 's'}`;
+    labelId = `${hoursRemaining} jam`;
+  } else {
+    labelEn = `${remainderMinutes} minute${remainderMinutes === 1 ? '' : 's'}`;
+    labelId = `${remainderMinutes} menit`;
+  }
+
+  return {
+    minutesRemaining,
+    hoursRemaining,
+    remainderMinutes,
+    labelEn,
+    labelId,
+  };
+}
+
+export interface StreakReminderStageEvaluation {
+  stage: 'NONE' | 'DAILY' | 'MIDNIGHT_URGENT';
+  dayKey: string;
+  localHhmm: string;
+  minutesRemaining: number;
+  timeRemainingLabelEn: string;
+  timeRemainingLabelId: string;
+}
+
+export const PRE_MIDNIGHT_URGENT_START_MINUTES = 23 * 60; // 23:00 local time
+const LATE_DAILY_REMINDER_CUTOFF_MINUTES = 22 * 60 + 45; // Avoid double-ping if user picked >= 22:45
+
+export function evaluateStreakReminderStages(params: {
+  now: Date;
+  timeZone: string;
+  reminderEnabled: boolean;
+  reminderTime: string;
+  notificationsStreaks?: boolean;
+  lastReminderDayKey?: string | null;
+  lastMidnightWarningDayKey?: string | null;
+  pendingStreaksCount: number;
+}): StreakReminderStageEvaluation {
+  const tz = params.timeZone || 'UTC';
+  const clock = getLocalClockParts(params.now, tz);
+  const remaining = computeTimeRemainingBeforeMidnight(params.now, tz);
+
+  if (
+    !params.reminderEnabled ||
+    params.notificationsStreaks === false ||
+    params.pendingStreaksCount <= 0
+  ) {
+    return {
+      stage: 'NONE',
+      dayKey: clock.dayKey,
+      localHhmm: clock.hhmm,
+      minutesRemaining: remaining.minutesRemaining,
+      timeRemainingLabelEn: remaining.labelEn,
+      timeRemainingLabelId: remaining.labelId,
+    };
+  }
+
+  const normalizedTime = isValidReminderTime(params.reminderTime)
+    ? params.reminderTime.trim()
+    : '20:00';
+  const [targetH, targetM] = normalizedTime.split(':').map(Number);
+  const targetMinutes = targetH * 60 + targetM;
+
+  // Stage 2: Final hour before midnight (23:00–23:59 local time) last-chance alert
+  if (
+    clock.minutesSinceMidnight >= PRE_MIDNIGHT_URGENT_START_MINUTES &&
+    params.lastMidnightWarningDayKey !== clock.dayKey
+  ) {
+    const alreadyGotLateDailyToday =
+      params.lastReminderDayKey === clock.dayKey &&
+      targetMinutes >= LATE_DAILY_REMINDER_CUTOFF_MINUTES;
+    if (!alreadyGotLateDailyToday) {
+      return {
+        stage: 'MIDNIGHT_URGENT',
+        dayKey: clock.dayKey,
+        localHhmm: clock.hhmm,
+        minutesRemaining: remaining.minutesRemaining,
+        timeRemainingLabelEn: remaining.labelEn,
+        timeRemainingLabelId: remaining.labelId,
+      };
+    }
+  }
+
+  // Stage 1: User-configured daily push reminder time (e.g. 20:00)
+  if (
+    params.lastReminderDayKey !== clock.dayKey &&
+    clock.minutesSinceMidnight >= targetMinutes
+  ) {
+    return {
+      stage: 'DAILY',
+      dayKey: clock.dayKey,
+      localHhmm: clock.hhmm,
+      minutesRemaining: remaining.minutesRemaining,
+      timeRemainingLabelEn: remaining.labelEn,
+      timeRemainingLabelId: remaining.labelId,
+    };
+  }
+
+  return {
+    stage: 'NONE',
+    dayKey: clock.dayKey,
+    localHhmm: clock.hhmm,
+    minutesRemaining: remaining.minutesRemaining,
+    timeRemainingLabelEn: remaining.labelEn,
+    timeRemainingLabelId: remaining.labelId,
+  };
+}
+
 export function shouldSendDailyStreakReminder(params: {
   now: Date;
   timeZone: string;

@@ -1,5 +1,6 @@
 import { Binary, MongoClient, type Db } from 'mongodb';
 import { DEFAULT_ROLE_PERMISSIONS } from '../core/rbac';
+import { recordDbLatency } from '../core/perfMetrics';
 import type { PermissionKey, RoleName } from '../../shared/types';
 import {
   extractCaseConflictDbName,
@@ -55,9 +56,47 @@ let cachedCollections: NPostCollections | null = null;
 let cachedConfig: MongoRuntimeConfig | null = null;
 let initPromise: Promise<NPostCollections> | null = null;
 
+function instrumentCollection<T extends { _id: string }>(inner: CollectionLike<T>): CollectionLike<T> {
+  const measure = async <R>(fn: () => Promise<R>): Promise<R> => {
+    const start = performance.now();
+    try {
+      return await fn();
+    } finally {
+      recordDbLatency(performance.now() - start);
+    }
+  };
+
+  return {
+    findOne: (filter, options) => measure(() => inner.findOne(filter, options)),
+    find: (filter, options) => {
+      const innerCursor = inner.find(filter, options);
+      const wrappedCursor = {
+        sort(spec: Record<string, 1 | -1>) {
+          innerCursor.sort(spec);
+          return wrappedCursor;
+        },
+        limit(n: number) {
+          innerCursor.limit(n);
+          return wrappedCursor;
+        },
+        toArray: () => measure(() => innerCursor.toArray()),
+      };
+      return wrappedCursor;
+    },
+    insertOne: (doc) => measure(() => inner.insertOne(doc)),
+    insertMany: (docs) => measure(() => inner.insertMany(docs)),
+    updateOne: (filter, update, options) => measure(() => inner.updateOne(filter, update, options)),
+    updateMany: (filter, update) => measure(() => inner.updateMany(filter, update)),
+    deleteOne: (filter) => measure(() => inner.deleteOne(filter)),
+    deleteMany: (filter) => measure(() => inner.deleteMany(filter)),
+    countDocuments: (filter) => measure(() => inner.countDocuments(filter)),
+    createIndex: (spec, options) => inner.createIndex(spec, options),
+  };
+}
+
 function wrapMongoDb(db: Db): NPostCollections {
   const col = <T extends { _id: string }>(name: string) =>
-    db.collection<T>(name) as unknown as CollectionLike<T>;
+    instrumentCollection(db.collection<T>(name) as unknown as CollectionLike<T>);
 
   return {
     users: col<UserDoc>('users'),
@@ -102,7 +141,7 @@ async function wrapSqliteCompat(): Promise<NPostCollections> {
   const { openSqliteCompatDatabase, SqliteCompatCollection } = await import('./sqliteCompat');
   const sqlite = openSqliteCompatDatabase();
   const col = <T extends { _id: string }>(name: string) =>
-    new SqliteCompatCollection<T>(sqlite, name);
+    instrumentCollection(new SqliteCompatCollection<T>(sqlite, name));
 
   return {
     users: col<UserDoc>('users'),
@@ -164,23 +203,46 @@ async function ensureIndexes(c: NPostCollections): Promise<void> {
   await Promise.all([
     c.users.createIndex({ telegramId: 1 }, { unique: true }),
     c.users.createIndex({ username: 1 }, { unique: true }),
+    c.users.createIndex({ status: 1, currentStreakDays: -1, totalStreakDays: -1 }),
+    c.users.createIndex({ status: 1, followersSeed: -1 }),
     c.sessions.createIndex({ userId: 1 }),
     c.follows.createIndex({ followerId: 1 }),
     c.follows.createIndex({ followingId: 1 }),
+    c.user_blocks.createIndex({ blockerId: 1 }),
+    c.user_blocks.createIndex({ blockedId: 1 }),
+    c.user_mutes.createIndex({ muterId: 1 }),
+    c.user_mutes.createIndex({ mutedId: 1 }),
     c.posts.createIndex({ createdAt: -1 }),
+    c.posts.createIndex({ moderationStatus: 1, createdAt: -1 }),
+    c.posts.createIndex({ moderationStatus: 1, authorId: 1, isAnonymous: 1, createdAt: -1 }),
     c.posts.createIndex({ authorId: 1, createdAt: -1 }),
     c.comments.createIndex({ postId: 1, createdAt: 1 }),
+    c.comments.createIndex({ postId: 1, moderationStatus: 1, createdAt: 1 }),
+    c.comments.createIndex({ authorId: 1, moderationStatus: 1, createdAt: -1 }),
     c.post_likes.createIndex({ postId: 1 }),
-    c.post_reposts.createIndex({ postId: 1 }),
+    c.post_likes.createIndex({ userId: 1, createdAt: -1 }),
+    c.comment_likes.createIndex({ commentId: 1 }),
+    c.post_reposts.createIndex({ postId: 1, isStitch: 1 }),
+    c.saved_posts.createIndex({ userId: 1, postId: 1 }),
+    c.friend_streaks.createIndex({ userAId: 1 }),
+    c.friend_streaks.createIndex({ userBId: 1 }),
+    c.couple_streaks.createIndex({ userAId: 1 }),
+    c.couple_streaks.createIndex({ userBId: 1 }),
+    c.couple_streaks.createIndex({ status: 1, currentDays: -1 }),
+    c.group_streaks.createIndex({ status: 1, currentDays: -1 }),
+    c.group_members.createIndex({ userId: 1 }),
+    c.group_members.createIndex({ groupId: 1 }),
     c.streak_checkins.createIndex({ streakType: 1, streakId: 1, dayKey: 1 }),
+    c.streak_invitations.createIndex({ recipientId: 1, status: 1, createdAt: -1 }),
     c.wallet_transactions.createIndex({ userId: 1, createdAt: -1 }),
     c.wallet_transactions.createIndex(
       { idempotencyKey: 1 },
       { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } }
     ),
     c.coin_purchases.createIndex({ telegramPaymentChargeId: 1 }, { unique: true }),
-    c.premium_subscriptions.createIndex({ userId: 1, expiresAt: -1 }),
+    c.premium_subscriptions.createIndex({ userId: 1, status: 1, expiresAt: -1 }),
     c.notifications.createIndex({ userId: 1, createdAt: -1 }),
+    c.notifications.createIndex({ userId: 1, isRead: 1 }),
     c.admin_audit_logs.createIndex({ createdAt: -1 }),
     c.media_assets.createIndex({ userId: 1, createdAt: -1 }),
   ]);

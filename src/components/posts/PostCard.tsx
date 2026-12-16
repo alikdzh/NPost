@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Bookmark,
   EyeOff,
@@ -17,7 +18,10 @@ import type { PostDTO } from '../../shared/types';
 import { apiFetch } from '../../lib/api';
 import { useNPostStore } from '../../stores/useNPostStore';
 import { RoleBadge, UserAvatar, VerifiedBadge } from '../badges/RoleBadge';
-import { PostPngModal } from './PostPngModal';
+
+const PostPngModal = lazy(() =>
+  import('./PostPngModal').then((m) => ({ default: m.PostPngModal }))
+);
 
 interface PostCardProps {
   post: PostDTO;
@@ -41,13 +45,14 @@ export function formatCompactNumber(n: number): string {
   return String(n);
 }
 
-export function PostCard({ post, onUpdate, compact = false }: PostCardProps) {
-  const { navigate, showToast } = useNPostStore();
+function PostCardInner({ post, onUpdate, compact = false }: PostCardProps) {
+  const navigate = useNPostStore((s) => s.navigate);
+  const showToast = useNPostStore((s) => s.showToast);
   const [menuOpen, setMenuOpen] = useState(false);
   const [pngModalOpen, setPngModalOpen] = useState(false);
   const isAnonymousPost = Boolean(post.isAnonymous || post.author.id === 'anonymous');
 
-  const toggleLike = async () => {
+  const toggleLike = useCallback(async () => {
     const optimistic: PostDTO = {
       ...post,
       isLiked: !post.isLiked,
@@ -63,28 +68,31 @@ export function PostCard({ post, onUpdate, compact = false }: PostCardProps) {
       onUpdate(post);
       showToast('Could not update like.', 'error');
     }
-  };
+  }, [post, onUpdate, showToast]);
 
-  const toggleRepost = async (isStitch = false) => {
-    const optimistic: PostDTO = {
-      ...post,
-      isReposted: !post.isReposted,
-      repostsCount: post.repostsCount + (post.isReposted ? -1 : 1),
-    };
-    onUpdate(optimistic);
-    try {
-      const res = await apiFetch<{ post: PostDTO }>(`/api/v1/posts/${post.id}/repost`, {
-        method: 'POST',
-        body: JSON.stringify({ isStitch }),
-      });
-      onUpdate(res.post);
-    } catch {
-      onUpdate(post);
-      showToast('Could not repost.', 'error');
-    }
-  };
+  const toggleRepost = useCallback(
+    async (isStitch = false) => {
+      const optimistic: PostDTO = {
+        ...post,
+        isReposted: !post.isReposted,
+        repostsCount: post.repostsCount + (post.isReposted ? -1 : 1),
+      };
+      onUpdate(optimistic);
+      try {
+        const res = await apiFetch<{ post: PostDTO }>(`/api/v1/posts/${post.id}/repost`, {
+          method: 'POST',
+          body: JSON.stringify({ isStitch }),
+        });
+        onUpdate(res.post);
+      } catch {
+        onUpdate(post);
+        showToast('Could not repost.', 'error');
+      }
+    },
+    [post, onUpdate, showToast]
+  );
 
-  const toggleSave = async () => {
+  const toggleSave = useCallback(async () => {
     const optimistic: PostDTO = { ...post, isSaved: !post.isSaved };
     onUpdate(optimistic);
     try {
@@ -96,9 +104,9 @@ export function PostCard({ post, onUpdate, compact = false }: PostCardProps) {
     } catch {
       onUpdate(post);
     }
-  };
+  }, [post, onUpdate, showToast]);
 
-  const handleReport = async () => {
+  const handleReport = useCallback(async () => {
     setMenuOpen(false);
     try {
       await apiFetch('/api/v1/reports', {
@@ -113,9 +121,9 @@ export function PostCard({ post, onUpdate, compact = false }: PostCardProps) {
     } catch {
       showToast('Failed to submit report.', 'error');
     }
-  };
+  }, [post.id, showToast]);
 
-  const handleMute = async () => {
+  const handleMute = useCallback(async () => {
     setMenuOpen(false);
     try {
       await apiFetch(`/api/v1/mutes/${post.author.id}`, { method: 'POST' });
@@ -123,18 +131,18 @@ export function PostCard({ post, onUpdate, compact = false }: PostCardProps) {
     } catch {
       showToast('Unable to mute user.', 'error');
     }
-  };
+  }, [post.author.id, post.author.username, showToast]);
 
-  const handleShare = async () => {
+  const handleShare = useCallback(async () => {
     const shareUrl = `${window.location.origin}/post/${post.id}`;
     if (navigator.clipboard) {
       await navigator.clipboard.writeText(shareUrl).catch(() => undefined);
     }
     showToast('Post link copied to clipboard', 'success');
-  };
+  }, [post.id, showToast]);
 
   return (
-    <article className="px-4 py-4 border-b border-white/[0.08] hover:bg-white/[0.015] transition-colors">
+    <article className="npost-feed-item px-4 py-4 border-b border-white/[0.08] hover:bg-white/[0.015] transition-colors">
       <div className="flex items-start gap-3">
         {isAnonymousPost ? (
           <div className="shrink-0 rounded-full" aria-label="Anonymous author">
@@ -284,6 +292,8 @@ export function PostCard({ post, onUpdate, compact = false }: PostCardProps) {
                     key={idx}
                     src={url}
                     alt={`Attachment ${idx + 1} by ${post.author.displayName}`}
+                    loading="lazy"
+                    decoding="async"
                     referrerPolicy="no-referrer"
                     className="w-full max-h-80 object-cover rounded-2xl border border-white/10"
                   />
@@ -411,10 +421,16 @@ export function PostCard({ post, onUpdate, compact = false }: PostCardProps) {
         </div>
       </div>
 
-      <PostPngModal
-        post={pngModalOpen ? post : null}
-        onClose={() => setPngModalOpen(false)}
-      />
+      {pngModalOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <Suspense fallback={null}>
+            <PostPngModal post={post} onClose={() => setPngModalOpen(false)} />
+          </Suspense>,
+          document.body
+        )}
     </article>
   );
 }
+
+export const PostCard = memo(PostCardInner);

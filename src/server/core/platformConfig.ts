@@ -1,4 +1,5 @@
 import { getCollections } from '../db/database';
+import { cacheDel, cacheGetOrSet } from './cache';
 import { parseTelegramIdAllowlist } from './rbac';
 import { isValidReminderTime } from './streakRules';
 
@@ -411,8 +412,16 @@ export function getRuntimeEnvSummary(env: NodeJS.ProcessEnv = process.env): Runt
   };
 }
 
+const PLATFORM_CONFIG_CACHE_KEY = 'npost:platform_config';
+
+export async function invalidatePlatformConfigCache(): Promise<void> {
+  await cacheDel(PLATFORM_CONFIG_CACHE_KEY);
+}
+
 export async function getPlatformConfig(): Promise<PlatformConfigSnapshot> {
-  const db = await getCollections();
-  const rows = await db.platform_settings.find().toArray();
-  return resolvePlatformConfig(rows);
+  return cacheGetOrSet(PLATFORM_CONFIG_CACHE_KEY, 30, async () => {
+    const db = await getCollections();
+    const rows = await db.platform_settings.find().toArray();
+    return resolvePlatformConfig(rows);
+  });
 }

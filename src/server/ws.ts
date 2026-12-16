@@ -74,6 +74,16 @@ class RealtimeHub {
       }
     }
   }
+
+  sendToUser(userId: string, event: RealtimeEvent) {
+    if (!this.wss || !userId) return;
+    const data = JSON.stringify(event);
+    for (const [client, boundUserId] of this.socketUsers.entries()) {
+      if (boundUserId === userId && client.readyState === WebSocket.OPEN) {
+        client.send(data);
+      }
+    }
+  }
 }
 
 export const realtimeHub = new RealtimeHub();

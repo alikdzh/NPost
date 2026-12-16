@@ -1,9 +1,18 @@
 import crypto from 'node:crypto';
 import express, { Router } from 'express';
 import { z } from 'zod';
-import { getCollections, isDuplicateKeyError, toNodeBuffer, toStorageBinary } from '../db/database';
+import { getCollections, isDuplicateKeyError, toNodeBuffer } from '../db/database';
 import { escapeMongoRegex } from '../db/config';
-import { getFullUserProfile, getPublicUserSummary, hydratePostRow } from '../db/queries';
+import {
+  getFullUserProfile,
+  getPublicUserSummariesBatch,
+  getPublicUserSummary,
+  hydratePostRow,
+  hydratePostsBatch,
+  invalidateUserSummaryCache,
+} from '../db/queries';
+import { cacheDelByPrefix, cacheGetOrSet } from '../core/cache';
+import { storeMediaObject } from '../core/objectStorage';
 import { validateAndNormalizeUsername } from '../core/rbac';
 import { asyncHandler, rateLimit, requireActiveAccount, requireAuth } from '../middleware/auth';
 import {
@@ -61,13 +70,24 @@ router.get(
     let selectedIds: { id: string; createdAt: string }[] = [];
 
     if (feed === 'trending') {
-      const candidatePosts = await db.posts.find(filter).sort({ createdAt: -1 }).limit(80).toArray();
+      const candidatePosts = await db.posts
+        .find(filter, { projection: { _id: 1, createdAt: 1, viewsCount: 1 } })
+        .sort({ createdAt: -1 })
+        .limit(80)
+        .toArray();
       const postIds = candidatePosts.map((p) => p._id);
       const [likes, comments] =
         postIds.length > 0
           ? await Promise.all([
-              db.post_likes.find({ postId: { $in: postIds } }).toArray(),
-              db.comments.find({ postId: { $in: postIds }, moderationStatus: 'VISIBLE' }).toArray(),
+              db.post_likes
+                .find({ postId: { $in: postIds } }, { projection: { postId: 1 } })
+                .toArray(),
+              db.comments
+                .find(
+                  { postId: { $in: postIds }, moderationStatus: 'VISIBLE' },
+                  { projection: { postId: 1 } }
+                )
+                .toArray(),
             ])
           : [[], []];
 
@@ -91,10 +111,17 @@ router.get(
     } else {
       const rows = await db.posts.find(filter).sort({ createdAt: -1 }).limit(limit).toArray();
       selectedIds = rows.map((r) => ({ id: r._id, createdAt: r.createdAt }));
+      const posts = await hydratePostsBatch(rows, viewerId);
+      const nextCursor =
+        selectedIds.length === limit ? selectedIds[selectedIds.length - 1].createdAt : null;
+      res.json({ posts, nextCursor });
+      return;
     }
 
-    const hydrated = await Promise.all(selectedIds.map((r) => hydratePostRow(r.id, viewerId)));
-    const posts = hydrated.filter((p): p is NonNullable<typeof p> => Boolean(p));
+    const posts = await hydratePostsBatch(
+      selectedIds.map((r) => r.id),
+      viewerId
+    );
     const nextCursor =
       selectedIds.length === limit ? selectedIds[selectedIds.length - 1].createdAt : null;
 
@@ -116,7 +143,10 @@ const createPostSchema = z.object({
         .max(2_000_000)
         .refine(
           (val) =>
-            val.startsWith('data:image/') || val.startsWith('card://') || val.startsWith('/'),
+            val.startsWith('data:image/') ||
+            val.startsWith('card://') ||
+            val.startsWith('/') ||
+            /^https:\/\/[a-z0-9.-]+\.public\.blob\.vercel-storage\.com\//i.test(val),
           'Invalid media format.'
         )
     )
@@ -184,6 +214,7 @@ router.post(
 
     const post = await hydratePostRow(postId, req.auth!.userId);
     realtimeHub.broadcast({ type: 'POST_CREATED', payload: post });
+    void cacheDelByPrefix('npost:explore_topics').catch(() => undefined);
 
     if (!parsed.data.isAnonymous) {
       const authorId = req.auth!.userId;
@@ -261,11 +292,14 @@ router.get(
       if (cl.userId === viewerId) likedByViewer.add(cl.commentId);
     }
 
+    const authorIds = Array.from(new Set(rawComments.map((c) => c.authorId)));
+    const authorMap = await getPublicUserSummariesBatch(authorIds);
+
     const byId = new Map<string, CommentDTO>();
     const roots: CommentDTO[] = [];
 
     for (const r of rawComments) {
-      const author = await getPublicUserSummary(r.authorId);
+      const author = authorMap.get(r.authorId);
       if (!author) continue;
       const node: CommentDTO = {
         id: r._id,
@@ -551,25 +585,29 @@ router.get(
             .find({ _id: { $in: likedDocs.map((l) => l.postId) }, moderationStatus: 'VISIBLE' })
             .toArray()
         : [];
-    const likedPostSet = new Set(likedPostDocs.map((p) => p._id));
-    const orderedLikedIds = likedDocs.map((l) => l.postId).filter((id) => likedPostSet.has(id));
+    const likedPostMap = new Map(likedPostDocs.map((p) => [p._id, p]));
+    const orderedLikedRows = likedDocs
+      .map((l) => likedPostMap.get(l.postId))
+      .filter((p): p is NonNullable<typeof p> => Boolean(p));
 
     const commentedPostIds = Array.from(new Set(commentRows.map((c) => c.postId)));
     const commentedPosts =
       commentedPostIds.length > 0
-        ? await db.posts.find({ _id: { $in: commentedPostIds } }).toArray()
+        ? await db.posts
+            .find({ _id: { $in: commentedPostIds } }, { projection: { _id: 1, content: 1 } })
+            .toArray()
         : [];
     const postContentMap = new Map(commentedPosts.map((p) => [p._id, p.content]));
 
     const [hydratedPosts, hydratedLiked] = await Promise.all([
-      Promise.all(postsRows.map((p) => hydratePostRow(p._id, req.auth!.userId))),
-      Promise.all(orderedLikedIds.map((id) => hydratePostRow(id, req.auth!.userId))),
+      hydratePostsBatch(postsRows, req.auth!.userId),
+      hydratePostsBatch(orderedLikedRows, req.auth!.userId),
     ]);
 
     res.json({
       profile,
-      posts: hydratedPosts.filter(Boolean),
-      likedPosts: hydratedLiked.filter(Boolean),
+      posts: hydratedPosts,
+      likedPosts: hydratedLiked,
       replies: commentRows.map((c) => ({
         id: c._id,
         content: c.content,
@@ -604,22 +642,58 @@ router.post(
       return;
     }
 
-    const db = await getCollections();
-    const mediaId = `med_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
-    await db.media_assets.insertOne({
-      _id: mediaId,
+    const stored = await storeMediaObject({
       userId: req.auth!.userId,
       kind: parsed.data.kind,
       mimeType: validated.mimeType,
-      data: toStorageBinary(validated.buffer),
-      byteSize: validated.buffer.length,
-      createdAt: new Date().toISOString(),
+      buffer: validated.buffer,
     });
 
     res.status(201).json({
-      id: mediaId,
-      url: `/api/v1/media/${mediaId}`,
+      id: stored.id,
+      url: stored.url,
+      mimeType: stored.mimeType,
+      byteSize: stored.byteSize,
+      storage: stored.storage,
+    });
+  })
+);
+
+router.post(
+  '/posts/media-upload',
+  requireAuth,
+  requireActiveAccount,
+  rateLimit(30, 60_000),
+  express.raw({
+    type: ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif'],
+    limit: '6mb',
+  }),
+  asyncHandler(async (req, res) => {
+    if (!Buffer.isBuffer(req.body)) {
+      res.status(400).json({ error: 'Unsupported post image file type.' });
+      return;
+    }
+
+    const contentType = String(req.headers['content-type'] || '');
+    const validated = parseAndValidateMediaBuffer(req.body, contentType, 'post');
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+
+    const stored = await storeMediaObject({
+      userId: req.auth!.userId,
+      kind: 'post',
       mimeType: validated.mimeType,
+      buffer: validated.buffer,
+    });
+
+    res.status(201).json({
+      id: stored.id,
+      url: stored.url,
+      mimeType: stored.mimeType,
+      byteSize: stored.byteSize,
+      storage: stored.storage,
     });
   })
 );
@@ -660,22 +734,19 @@ router.post(
       return;
     }
 
-    const db = await getCollections();
-    const mediaId = `med_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
-    await db.media_assets.insertOne({
-      _id: mediaId,
+    const stored = await storeMediaObject({
       userId: req.auth!.userId,
       kind: kindParam,
       mimeType: validated.mimeType,
-      data: toStorageBinary(validated.buffer),
-      byteSize: validated.buffer.length,
-      createdAt: new Date().toISOString(),
+      buffer: validated.buffer,
     });
 
     res.status(201).json({
-      id: mediaId,
-      url: `/api/v1/media/${mediaId}`,
-      mimeType: validated.mimeType,
+      id: stored.id,
+      url: stored.url,
+      mimeType: stored.mimeType,
+      byteSize: stored.byteSize,
+      storage: stored.storage,
     });
   })
 );
@@ -698,6 +769,12 @@ router.get(
       return;
     }
 
+    const etag = `"${id}"`;
+    if (req.headers['if-none-match'] === etag) {
+      res.status(304).setHeader('ETag', etag).setHeader('Cache-Control', 'public, max-age=31536000, immutable').end();
+      return;
+    }
+
     const db = await getCollections();
     const row = await db.media_assets.findOne({ _id: id });
 
@@ -713,6 +790,7 @@ router.get(
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Disposition', 'inline');
     res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('ETag', etag);
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
 
     const rangeHeader = req.headers.range;
@@ -863,6 +941,7 @@ router.patch(
       await cleanupOldMedia(current.coverUrl, nextCoverUrl);
     }
 
+    await invalidateUserSummaryCache(userId);
     res.json({ profile: await getFullUserProfile(userId, userId) });
   })
 );
@@ -974,18 +1053,22 @@ router.get(
     const db = await getCollections();
     const viewerId = req.auth!.userId;
 
-    const allPosts = await db.posts.find({ moderationStatus: 'VISIBLE' }).toArray();
-
-    const tagCounts = new Map<string, number>();
-
-    for (const p of allPosts) {
-      for (const tag of p.hashtags ?? []) {
-        tagCounts.set(tag, (tagCounts.get(tag) ?? 0) + 1);
+    const allTagCounts = await cacheGetOrSet('npost:explore_topics:v1', 60, async () => {
+      const recentTagPosts = await db.posts
+        .find({ moderationStatus: 'VISIBLE' }, { projection: { hashtags: 1 } })
+        .sort({ createdAt: -1 })
+        .limit(250)
+        .toArray();
+      const counts = new Map<string, number>();
+      for (const p of recentTagPosts) {
+        for (const tag of p.hashtags ?? []) {
+          counts.set(tag, (counts.get(tag) ?? 0) + 1);
+        }
       }
-    }
+      return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
+    });
 
-    const trendingTopics = Array.from(tagCounts.entries())
-      .sort((a, b) => b[1] - a[1])
+    const trendingTopics = allTagCounts
       .filter(([tag]) => (!qLower ? true : tag.toLowerCase().includes(qLower)))
       .slice(0, 6)
       .map(([tag, count], idx) => ({
@@ -1010,36 +1093,42 @@ router.get(
       ];
     }
 
-    const [suggestedUsers, viewerFollows] = await Promise.all([
-      db.users.find(userFilter).sort({ followersSeed: -1 }).limit(12).toArray(),
-      db.follows.find({ followerId: viewerId }).toArray(),
+    const searchRegex = q ? escapeMongoRegex(q) : '';
+    const [suggestedUsers, viewerFollows, matchedPostRows] = await Promise.all([
+      db.users
+        .find(userFilter, { projection: { _id: 1 } })
+        .sort({ followersSeed: -1 })
+        .limit(12)
+        .toArray(),
+      db.follows.find({ followerId: viewerId }, { projection: { followingId: 1 } }).toArray(),
+      qLower
+        ? db.posts
+            .find({
+              moderationStatus: 'VISIBLE',
+              $or: [
+                { content: { $regex: searchRegex, $options: 'i' } },
+                { hashtags: { $regex: searchRegex, $options: 'i' } },
+              ],
+            })
+            .sort({ createdAt: -1 })
+            .limit(15)
+            .toArray()
+        : Promise.resolve([]),
     ]);
+
     const followingSet = new Set(viewerFollows.map((f) => f.followingId));
+    const [userSummaries, matchingPosts] = await Promise.all([
+      getPublicUserSummariesBatch(suggestedUsers.map((u) => u._id)),
+      matchedPostRows.length > 0 ? hydratePostsBatch(matchedPostRows, viewerId) : Promise.resolve([]),
+    ]);
 
-    const people = (
-      await Promise.all(
-        suggestedUsers.map(async (u) => {
-          const summary = await getPublicUserSummary(u._id);
-          if (!summary) return null;
-          return { ...summary, isFollowing: followingSet.has(u._id) };
-        })
-      )
-    ).filter(Boolean);
-
-    const matchingPosts = qLower
-      ? (
-          await Promise.all(
-            allPosts
-              .filter(
-                (p) =>
-                  p.content.toLowerCase().includes(qLower) ||
-                  p.hashtags.some((t) => t.toLowerCase().includes(qLower))
-              )
-              .slice(0, 15)
-              .map((p) => hydratePostRow(p._id, viewerId))
-          )
-        ).filter(Boolean)
-      : [];
+    const people = suggestedUsers
+      .map((u) => {
+        const summary = userSummaries.get(u._id);
+        if (!summary) return null;
+        return { ...summary, isFollowing: followingSet.has(u._id) };
+      })
+      .filter(Boolean);
 
     res.json({ trendingTopics, people, matchingPosts });
   })
@@ -1056,8 +1145,8 @@ router.get(
     const db = await getCollections();
 
     const [blockedByMe, blockedMe] = await Promise.all([
-      db.user_blocks.find({ blockerId: viewerId }).toArray(),
-      db.user_blocks.find({ blockedId: viewerId }).toArray(),
+      db.user_blocks.find({ blockerId: viewerId }, { projection: { blockedId: 1 } }).toArray(),
+      db.user_blocks.find({ blockedId: viewerId }, { projection: { blockerId: 1 } }).toArray(),
     ]);
     const excludedIds = Array.from(
       new Set([
@@ -1083,23 +1172,22 @@ router.get(
     }
 
     const matchedUsers = await db.users
-      .find(filter)
+      .find(filter, { projection: { _id: 1, telegramId: 1 } })
       .sort({ currentStreakDays: -1, createdAt: -1 })
       .limit(limit)
       .toArray();
 
-    const users = (
-      await Promise.all(
-        matchedUsers.map(async (u): Promise<UserSearchResultDTO | null> => {
-          const summary = await getPublicUserSummary(u._id);
-          if (!summary) return null;
-          return {
-            ...summary,
-            telegramId: u.telegramId,
-          };
-        })
-      )
-    ).filter((u): u is UserSearchResultDTO => u !== null);
+    const summaryMap = await getPublicUserSummariesBatch(matchedUsers.map((u) => u._id));
+    const users: UserSearchResultDTO[] = matchedUsers
+      .map((u): UserSearchResultDTO | null => {
+        const summary = summaryMap.get(u._id);
+        if (!summary) return null;
+        return {
+          ...summary,
+          telegramId: u.telegramId,
+        };
+      })
+      .filter((u): u is UserSearchResultDTO => u !== null);
 
     res.json({ users });
   })

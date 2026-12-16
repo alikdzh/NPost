@@ -1,65 +1,132 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Plus, RefreshCw } from 'lucide-react';
 import type { PostDTO } from '../shared/types';
 import { apiFetch } from '../lib/api';
-import { useNPostStore } from '../stores/useNPostStore';
+import { type FeedTab, useNPostStore } from '../stores/useNPostStore';
 import { AppShell } from '../components/layout/AppShell';
 import { PostCard } from '../components/posts/PostCard';
 
-type FeedTab = 'for_you' | 'following' | 'trending';
+const FEED_CACHE_TTL_MS = 45_000;
+const INITIAL_FEED_PAGE_SIZE = 12;
 
 export function HomeScreen() {
-  const { navigate, showToast } = useNPostStore();
-  const [tab, setTab] = useState<FeedTab>('for_you');
-  const [posts, setPosts] = useState<PostDTO[]>([]);
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+  const navigate = useNPostStore((s) => s.navigate);
+  const showToast = useNPostStore((s) => s.showToast);
+  const tab = useNPostStore((s) => s.homeActiveTab);
+  const setTab = useNPostStore((s) => s.setHomeActiveTab);
+  const cachedTab = useNPostStore((s) => s.feedCache[tab]);
+  const setFeedCache = useNPostStore((s) => s.setFeedCache);
+  const updateCachedPost = useNPostStore((s) => s.updateCachedPost);
+
+  const [posts, setPosts] = useState<PostDTO[]>(() => cachedTab?.posts ?? []);
+  const [nextCursor, setNextCursor] = useState<string | null>(() => cachedTab?.nextCursor ?? null);
+  const [loading, setLoading] = useState(() => !(cachedTab && cachedTab.posts.length > 0));
   const [loadingMore, setLoadingMore] = useState(false);
   const [feedError, setFeedError] = useState<string | null>(null);
+  const sentinelRef = useRef<HTMLDivElement>(null);
+  const loadingMoreRef = useRef(false);
+  const postsRef = useRef<PostDTO[]>(posts);
+  postsRef.current = posts;
 
-  const loadFeed = useCallback(async (selectedTab: FeedTab) => {
-    setLoading(true);
-    setFeedError(null);
-    try {
-      const res = await apiFetch<{ posts?: PostDTO[]; nextCursor?: string | null }>(
-        `/api/v1/posts?feed=${selectedTab}&limit=15`
-      );
-      setPosts(Array.isArray(res.posts) ? res.posts : []);
-      setNextCursor(res.nextCursor ?? null);
-    } catch (err) {
-      setPosts((prev) => (Array.isArray(prev) ? prev : []));
-      setFeedError(err instanceof Error ? err.message : 'Unable to load feed.');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const loadFeed = useCallback(
+    async (selectedTab: FeedTab, forceRefresh = false) => {
+      const existingCache = useNPostStore.getState().feedCache[selectedTab];
+      if (
+        !forceRefresh &&
+        existingCache &&
+        Date.now() - existingCache.fetchedAt < FEED_CACHE_TTL_MS
+      ) {
+        setPosts(existingCache.posts);
+        setNextCursor(existingCache.nextCursor);
+        setFeedError(null);
+        setLoading(false);
+        return;
+      }
+
+      setLoading(true);
+      setFeedError(null);
+      try {
+        const res = await apiFetch<{ posts?: PostDTO[]; nextCursor?: string | null }>(
+          `/api/v1/posts?feed=${selectedTab}&limit=${INITIAL_FEED_PAGE_SIZE}`
+        );
+        const nextPosts = Array.isArray(res.posts) ? res.posts : [];
+        const cursor = res.nextCursor ?? null;
+        setPosts(nextPosts);
+        setNextCursor(cursor);
+        setFeedCache(selectedTab, {
+          posts: nextPosts,
+          nextCursor: cursor,
+          fetchedAt: Date.now(),
+          scrollY: 0,
+        });
+      } catch (err) {
+        setPosts((prev) => (Array.isArray(prev) ? prev : []));
+        setFeedError(err instanceof Error ? err.message : 'Unable to load feed.');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [setFeedCache]
+  );
 
   useEffect(() => {
-    loadFeed(tab);
+    void loadFeed(tab, false);
   }, [tab, loadFeed]);
 
-  const loadMore = async () => {
-    if (!nextCursor || loadingMore) return;
+  const loadMore = useCallback(async () => {
+    if (!nextCursor || loadingMoreRef.current) return;
+    loadingMoreRef.current = true;
     setLoadingMore(true);
     try {
       const res = await apiFetch<{ posts?: PostDTO[]; nextCursor?: string | null }>(
-        `/api/v1/posts?feed=${tab}&cursor=${encodeURIComponent(nextCursor)}&limit=15`
+        `/api/v1/posts?feed=${tab}&cursor=${encodeURIComponent(nextCursor)}&limit=${INITIAL_FEED_PAGE_SIZE}`
       );
       const more = Array.isArray(res.posts) ? res.posts : [];
-      setPosts((prev) => [...(Array.isArray(prev) ? prev : []), ...more]);
-      setNextCursor(res.nextCursor ?? null);
+      const newCursor = res.nextCursor ?? null;
+      const base = Array.isArray(postsRef.current) ? postsRef.current : [];
+      const seen = new Set(base.map((p) => p.id));
+      const merged = [...base, ...more.filter((p) => !seen.has(p.id))];
+      setPosts(merged);
+      setNextCursor(newCursor);
+      setFeedCache(tab, {
+        posts: merged,
+        nextCursor: newCursor,
+        fetchedAt: Date.now(),
+        scrollY: window.scrollY || 0,
+      });
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to load more posts.', 'error');
     } finally {
+      loadingMoreRef.current = false;
       setLoadingMore(false);
     }
-  };
+  }, [nextCursor, tab, setFeedCache, showToast]);
 
-  const handleUpdatePost = (updated: PostDTO) => {
-    setPosts((prev) =>
-      (Array.isArray(prev) ? prev : []).map((p) => (p.id === updated.id ? updated : p))
+  // Automatic infinite scroll via IntersectionObserver
+  useEffect(() => {
+    const el = sentinelRef.current;
+    if (!el || !nextCursor || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting && !loadingMoreRef.current) {
+          void loadMore();
+        }
+      },
+      { rootMargin: '320px 0px' }
     );
-  };
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [nextCursor, loadMore]);
+
+  const handleUpdatePost = useCallback(
+    (updated: PostDTO) => {
+      setPosts((prev) =>
+        (Array.isArray(prev) ? prev : []).map((p) => (p.id === updated.id ? updated : p))
+      );
+      updateCachedPost(updated);
+    },
+    [updateCachedPost]
+  );
 
   const safePosts = Array.isArray(posts) ? posts : [];
 
@@ -98,7 +165,7 @@ export function HomeScreen() {
 
         <button
           type="button"
-          onClick={() => loadFeed(tab)}
+          onClick={() => loadFeed(tab, true)}
           aria-label="Refresh feed"
           className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-[#706B80] hover:text-white hover:bg-white/5"
         >
@@ -129,7 +196,7 @@ export function HomeScreen() {
           <p className="text-sm text-[#A5A0B5] max-w-sm mx-auto">{feedError}</p>
           <button
             type="button"
-            onClick={() => loadFeed(tab)}
+            onClick={() => loadFeed(tab, true)}
             className="mt-2 px-5 py-2.5 rounded-xl npost-gradient text-xs font-semibold text-white min-h-[40px]"
           >
             Retry
@@ -158,14 +225,14 @@ export function HomeScreen() {
           ))}
 
           {nextCursor && (
-            <div className="p-4 text-center">
+            <div ref={sentinelRef} className="p-4 text-center">
               <button
                 type="button"
                 onClick={loadMore}
                 disabled={loadingMore}
                 className="px-5 py-2.5 rounded-xl bg-[#181525] border border-white/10 text-xs font-medium text-[#A5A0B5] hover:text-white min-h-[40px]"
               >
-                {loadingMore ? 'Loading...' : 'Load more moments'}
+                {loadingMore ? 'Loading more moments...' : 'Load more moments'}
               </button>
             </div>
           )}

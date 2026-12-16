@@ -85,12 +85,28 @@ export async function resolveAuthFromHeader(
   if (!payload) return null;
 
   const db = await getCollections();
-  const session = await db.sessions.findOne({ _id: payload.sid, userId: payload.uid });
+  const session = await db.sessions.findOne(
+    { _id: payload.sid, userId: payload.uid },
+    { projection: { _id: 1, revoked: 1, expiresAt: 1 } }
+  );
   if (!session || session.revoked || new Date(session.expiresAt).getTime() <= Date.now()) {
     return null;
   }
 
-  const user = await db.users.findOne({ _id: payload.uid });
+  const user = await db.users.findOne(
+    { _id: payload.uid },
+    {
+      projection: {
+        _id: 1,
+        telegramId: 1,
+        username: 1,
+        displayName: 1,
+        role: 1,
+        timezone: 1,
+        status: 1,
+      },
+    }
+  );
   if (!user) return null;
 
   const envRole = resolveEnvAssignedRole(user.telegramId);
@@ -181,11 +197,31 @@ export function requireElevatedStaff(req: Request, res: Response, next: NextFunc
 }
 
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+const MAX_RATE_BUCKETS = 5000;
+
+export function pruneExpiredRateBuckets(nowMs = Date.now()): number {
+  let removed = 0;
+  for (const [k, v] of rateBuckets.entries()) {
+    if (v.resetAt <= nowMs) {
+      rateBuckets.delete(k);
+      removed += 1;
+    }
+  }
+  return removed;
+}
 
 export function rateLimit(maxRequests: number, windowMs: number): RequestHandler {
   return (req: Request, res: Response, next: NextFunction): void => {
     const key = `${req.auth?.userId ?? req.ip ?? 'anon'}:${req.baseUrl}${req.path}`;
     const now = Date.now();
+    if (rateBuckets.size >= MAX_RATE_BUCKETS) {
+      pruneExpiredRateBuckets(now);
+      if (rateBuckets.size >= MAX_RATE_BUCKETS) {
+        const oldestKey = rateBuckets.keys().next().value;
+        if (oldestKey) rateBuckets.delete(oldestKey);
+      }
+    }
+
     const bucket = rateBuckets.get(key);
     if (!bucket || bucket.resetAt <= now) {
       rateBuckets.set(key, { count: 1, resetAt: now + windowMs });

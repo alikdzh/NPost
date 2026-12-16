@@ -2,7 +2,8 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
 import { getCollections } from '../db/database';
-import { getPublicUserSummary } from '../db/queries';
+import { getPublicUserSummariesBatch, getPublicUserSummary } from '../db/queries';
+import { cacheGetOrSet } from '../core/cache';
 import { computeDayGap, getLocalDayKey, getNextMilestone } from '../core/streakRules';
 import {
   applyManualStreakFreeze,
@@ -224,37 +225,198 @@ router.get(
         .toArray(),
     ]);
 
-    const activeGroupDocs =
-      memberDocs.length > 0
-        ? await db.group_streaks
-            .find({ _id: { $in: memberDocs.map((m) => m.groupId) }, status: 'ACTIVE' })
+    const groupIds = memberDocs.map((m) => m.groupId);
+    const allStreakIds = [
+      ...friendDocs.map((f) => f._id),
+      ...coupleDocs.map((c) => c._id),
+      ...groupIds,
+    ];
+
+    const [activeGroupDocs, allGroupMembers, checkinsToday] = await Promise.all([
+      groupIds.length > 0
+        ? db.group_streaks
+            .find({ _id: { $in: groupIds }, status: 'ACTIVE' })
             .sort({ currentDays: -1 })
             .toArray()
-        : [];
-
-    const [friends, couples, groups, invitations] = await Promise.all([
-      Promise.all(friendDocs.map((r) => buildFriendStreakDTO(r._id, viewerId, dayKey))),
-      Promise.all(coupleDocs.map((r) => buildCoupleStreakDTO(r._id, viewerId, dayKey))),
-      Promise.all(activeGroupDocs.map((g) => buildGroupStreakDTO(g._id, viewerId, dayKey))),
-      Promise.all(
-        pendingInvites.map(async (inv) => ({
-          id: inv._id,
-          invitationType: inv.invitationType,
-          senderId: inv.senderId,
-          groupId: inv.groupId,
-          status: inv.status,
-          createdAt: inv.createdAt,
-          sender: await getPublicUserSummary(inv.senderId),
-        }))
-      ),
+        : Promise.resolve([]),
+      groupIds.length > 0
+        ? db.group_members.find({ groupId: { $in: groupIds } }).toArray()
+        : Promise.resolve([]),
+      allStreakIds.length > 0
+        ? db.streak_checkins.find({ streakId: { $in: allStreakIds }, dayKey }).toArray()
+        : Promise.resolve([]),
     ]);
 
-    res.json({
-      friends: friends.filter(Boolean),
-      couples: couples.filter(Boolean),
-      groups: groups.filter(Boolean),
-      invitations,
-    });
+    const neededUserIds = Array.from(
+      new Set([
+        ...friendDocs.map((r) => (r.userAId === viewerId ? r.userBId : r.userAId)),
+        ...coupleDocs.map((r) => (r.userAId === viewerId ? r.userBId : r.userAId)),
+        ...allGroupMembers.map((m) => m.userId),
+        ...pendingInvites.map((inv) => inv.senderId),
+      ])
+    );
+    const userMap = await getPublicUserSummariesBatch(neededUserIds);
+
+    const checkinKeySet = new Set(
+      checkinsToday.map((c) => `${c.streakType}__${c.streakId}__${c.userId}`)
+    );
+    const groupCheckinMap = new Map<string, Map<string, string>>();
+    for (const c of checkinsToday) {
+      if (c.streakType === 'GROUP') {
+        let gMap = groupCheckinMap.get(c.streakId);
+        if (!gMap) {
+          gMap = new Map();
+          groupCheckinMap.set(c.streakId, gMap);
+        }
+        gMap.set(c.userId, c.createdAt);
+      }
+    }
+
+    const friends: FriendStreakDTO[] = [];
+    for (const row of friendDocs) {
+      const partnerId = row.userAId === viewerId ? row.userBId : row.userAId;
+      const partner = userMap.get(partnerId);
+      if (!partner) continue;
+      const myChecked = checkinKeySet.has(`FRIEND__${row._id}__${viewerId}`);
+      const partnerChecked = checkinKeySet.has(`FRIEND__${row._id}__${partnerId}`);
+      const milestone = getNextMilestone(row.currentDays);
+      const history = Array.from({ length: 14 }, (_, idx) => idx < Math.min(14, row.currentDays));
+      const gap = row.lastCompletedDay ? computeDayGap(row.lastCompletedDay, dayKey) : 0;
+      const freezeProtectedToday =
+        Boolean(row.frozenUntilDay && computeDayGap(row.frozenUntilDay, dayKey) <= 0) ||
+        row.status === 'FROZEN';
+      const missedDaysPending = row.currentDays > 0 && gap > 1 && !freezeProtectedToday ? gap - 1 : 0;
+      friends.push({
+        id: row._id,
+        kind: 'FRIEND',
+        partner,
+        currentDays: row.currentDays,
+        longestDays: row.longestDays,
+        myCheckedInToday: myChecked,
+        partnerCheckedInToday: partnerChecked,
+        checkedCountToday: (myChecked ? 1 : 0) + (partnerChecked ? 1 : 0),
+        nextMilestone: milestone.target,
+        daysToMilestone: milestone.remaining,
+        recentActivity: partnerChecked
+          ? `${partner.displayName.split(' ')[0]} checked in · Today`
+          : freezeProtectedToday
+            ? 'Protected by Streak Freeze today'
+            : 'Waiting for daily check-in',
+        monthHistory: history,
+        freezeProtectedToday,
+        missedDaysPending,
+        status: row.status,
+      });
+    }
+
+    const couples: CoupleStreakDTO[] = [];
+    for (const row of coupleDocs) {
+      const partnerId = row.userAId === viewerId ? row.userBId : row.userAId;
+      const partner = userMap.get(partnerId);
+      if (!partner) continue;
+      const myChecked = checkinKeySet.has(`COUPLE__${row._id}__${viewerId}`);
+      const partnerChecked = checkinKeySet.has(`COUPLE__${row._id}__${partnerId}`);
+      const targets = [30, 60, 90, 120];
+      let foundCurrent = false;
+      const milestones = targets.map((target) => {
+        if (row.currentDays >= target) return { target, state: 'UNLOCKED' as const };
+        if (!foundCurrent) {
+          foundCurrent = true;
+          return { target, state: 'IN_PROGRESS' as const };
+        }
+        return { target, state: 'NEXT_UP' as const };
+      });
+      const next = getNextMilestone(row.currentDays);
+      const gap = row.lastCompletedDay ? computeDayGap(row.lastCompletedDay, dayKey) : 0;
+      const freezeProtectedToday = Boolean(
+        row.frozenUntilDay && computeDayGap(row.frozenUntilDay, dayKey) <= 0
+      );
+      const missedDaysPending = row.currentDays > 0 && gap > 1 && !freezeProtectedToday ? gap - 1 : 0;
+      couples.push({
+        id: row._id,
+        kind: 'COUPLE',
+        partner,
+        currentDays: row.currentDays,
+        longestDays: row.longestDays,
+        myCheckedInToday: myChecked,
+        partnerCheckedInToday: partnerChecked,
+        checkedCountToday: (myChecked ? 1 : 0) + (partnerChecked ? 1 : 0),
+        nextMilestone: next.target,
+        milestones,
+        recentActivity: partnerChecked
+          ? `${partner.displayName.split(' ')[0]} checked in · Today, 8:12 AM`
+          : freezeProtectedToday
+            ? 'Protected by Streak Freeze today'
+            : 'Waiting for today’s shared check-in',
+        freezeProtectedToday,
+        missedDaysPending,
+        status: row.status,
+      });
+    }
+
+    const membersByGroup = new Map<string, typeof allGroupMembers>();
+    for (const m of allGroupMembers) {
+      const list = membersByGroup.get(m.groupId) ?? [];
+      list.push(m);
+      membersByGroup.set(m.groupId, list);
+    }
+
+    const groups: GroupStreakDTO[] = [];
+    for (const g of activeGroupDocs) {
+      const mRows = membersByGroup.get(g._id) ?? [];
+      const gCheckins = groupCheckinMap.get(g._id);
+      const members = mRows
+        .map((m) => {
+          const user = userMap.get(m.userId);
+          if (!user) return null;
+          const checkedInAt = gCheckins?.get(m.userId) ?? null;
+          return {
+            user,
+            checkedInToday: Boolean(checkedInAt),
+            checkedInAt,
+            role: m.role,
+          };
+        })
+        .filter((m): m is NonNullable<typeof m> => m !== null);
+
+      const checkedInTodayCount = members.filter((m) => m.checkedInToday).length;
+      const myCheckedInToday = members.some((m) => m.user.id === viewerId && m.checkedInToday);
+      const gap = g.lastCompletedDay ? computeDayGap(g.lastCompletedDay, dayKey) : 0;
+      const freezeProtectedToday = Boolean(
+        g.frozenUntilDay && computeDayGap(g.frozenUntilDay, dayKey) <= 0
+      );
+      const missedDaysPending = g.currentDays > 0 && gap > 1 && !freezeProtectedToday ? gap - 1 : 0;
+      groups.push({
+        id: g._id,
+        kind: 'GROUP',
+        name: g.name,
+        description: g.description,
+        visibility: g.visibility,
+        minMembersPerDay: g.minMembersPerDay,
+        currentDays: g.currentDays,
+        totalMembers: members.length,
+        checkedInTodayCount,
+        myCheckedInToday,
+        telegramGroupLinked: Boolean(g.telegramChatId),
+        telegramChatTitle: g.telegramChatTitle,
+        members,
+        freezeProtectedToday,
+        missedDaysPending,
+        status: g.status,
+      });
+    }
+
+    const invitations = pendingInvites.map((inv) => ({
+      id: inv._id,
+      invitationType: inv.invitationType,
+      senderId: inv.senderId,
+      groupId: inv.groupId,
+      status: inv.status,
+      createdAt: inv.createdAt,
+      sender: userMap.get(inv.senderId) ?? null,
+    }));
+
+    res.json({ friends, couples, groups, invitations });
   })
 );
 
@@ -577,91 +739,114 @@ router.get(
     const period = String(req.query.period || 'weekly').toLowerCase();
     const viewerId = req.auth!.userId;
     const db = await getCollections();
+    const cacheKey = `npost:leaderboard:${category}:${period}`;
 
     let entries: LeaderboardEntryDTO[] = [];
 
     if (category === 'couple') {
-      const rows = await db.couple_streaks
-        .find({ status: 'ACTIVE' })
-        .sort({ currentDays: -1 })
-        .limit(20)
-        .toArray();
-
-      const mapped = (
-        await Promise.all(
-          rows.map(async (r) => {
-            const partnerId = r.userAId === viewerId ? r.userBId : r.userAId;
-            const user = await getPublicUserSummary(partnerId);
-            if (!user) return null;
-            const other =
-              r.userAId === viewerId || r.userBId === viewerId
-                ? null
-                : await getPublicUserSummary(r.userAId);
-            const label = other
-              ? `${other.displayName.split(' ')[0]} × ${user.displayName.split(' ')[0]}`
-              : `You × ${user.displayName.split(' ')[0]}`;
+      const rows = await cacheGetOrSet(cacheKey, 45, async () => {
+        const coupleDocs = await db.couple_streaks
+          .find({ status: 'ACTIVE' })
+          .sort({ currentDays: -1 })
+          .limit(20)
+          .toArray();
+        const uids = coupleDocs.flatMap((r) => [r.userAId, r.userBId]);
+        const userMap = await getPublicUserSummariesBatch(uids);
+        return coupleDocs
+          .map((r) => {
+            const userA = userMap.get(r.userAId);
+            const userB = userMap.get(r.userBId);
+            if (!userA || !userB) return null;
             return {
-              user,
-              label,
+              userA,
+              userB,
+              userAId: r.userAId,
+              userBId: r.userBId,
               streakDays: period === 'all_time' ? r.longestDays : r.currentDays,
-              isCurrentUser: r.userAId === viewerId || r.userBId === viewerId,
             };
           })
-        )
-      )
-        .filter((item): item is NonNullable<typeof item> => item !== null)
-        .sort((a, b) => b.streakDays - a.streakDays)
-        .slice(0, 10);
+          .filter((item): item is NonNullable<typeof item> => item !== null)
+          .sort((a, b) => b.streakDays - a.streakDays)
+          .slice(0, 10);
+      });
 
-      entries = mapped.map((c, idx) => ({
-        rank: idx + 1,
-        delta: 0,
-        ...c,
-      }));
+      entries = rows.map((r, idx) => {
+        const isCurrentUser = r.userAId === viewerId || r.userBId === viewerId;
+        const primaryUser = r.userAId === viewerId ? r.userB : r.userAId === r.userBId ? r.userA : r.userB;
+        const label = isCurrentUser
+          ? `You × ${primaryUser.displayName.split(' ')[0]}`
+          : `${r.userA.displayName.split(' ')[0]} × ${r.userB.displayName.split(' ')[0]}`;
+        return {
+          rank: idx + 1,
+          delta: 0,
+          user: primaryUser,
+          label,
+          streakDays: r.streakDays,
+          isCurrentUser,
+        };
+      });
     } else if (category === 'group') {
-      const groups = await db.group_streaks
-        .find({ status: 'ACTIVE' })
-        .sort({ currentDays: -1 })
-        .limit(12)
-        .toArray();
-      entries = (
-        await Promise.all(
-          groups.map(async (g, idx) => {
-            const owner = await getPublicUserSummary(g.ownerId);
+      const base = await cacheGetOrSet(cacheKey, 45, async () => {
+        const groups = await db.group_streaks
+          .find({ status: 'ACTIVE' })
+          .sort({ currentDays: -1 })
+          .limit(12)
+          .toArray();
+        const ownerMap = await getPublicUserSummariesBatch(groups.map((g) => g.ownerId));
+        return groups
+          .map((g) => {
+            const owner = ownerMap.get(g.ownerId);
             if (!owner) return null;
             return {
-              rank: idx + 1,
-              delta: 0,
+              ownerId: g.ownerId,
               user: owner,
               label: g.name,
               streakDays: period === 'all_time' ? g.longestDays : g.currentDays,
-              isCurrentUser: g.ownerId === viewerId,
             };
           })
-        )
-      ).filter((e): e is LeaderboardEntryDTO => e !== null);
+          .filter((item): item is NonNullable<typeof item> => item !== null);
+      });
+
+      entries = base.map((g, idx) => ({
+        rank: idx + 1,
+        delta: 0,
+        user: g.user,
+        label: g.label,
+        streakDays: g.streakDays,
+        isCurrentUser: g.ownerId === viewerId,
+      }));
     } else {
-      const users = await db.users
-        .find({ status: 'ACTIVE' })
-        .sort({ currentStreakDays: -1, totalStreakDays: -1 })
-        .limit(12)
-        .toArray();
-      entries = (
-        await Promise.all(
-          users.map(async (u, idx) => {
-            const summary = await getPublicUserSummary(u._id);
+      const base = await cacheGetOrSet(cacheKey, 45, async () => {
+        const users = await db.users
+          .find(
+            { status: 'ACTIVE' },
+            { projection: { _id: 1, currentStreakDays: 1, totalStreakDays: 1 } }
+          )
+          .sort({ currentStreakDays: -1, totalStreakDays: -1 })
+          .limit(12)
+          .toArray();
+        const summaryMap = await getPublicUserSummariesBatch(users.map((u) => u._id));
+        return users
+          .map((u) => {
+            const summary = summaryMap.get(u._id);
             if (!summary) return null;
             return {
-              rank: idx + 1,
-              delta: 0,
+              userId: u._id,
               user: summary,
-              label: u._id === viewerId ? 'You' : summary.displayName,
               streakDays: period === 'all_time' ? u.totalStreakDays : u.currentStreakDays,
-              isCurrentUser: u._id === viewerId,
             };
           })
-        )
-      ).filter((e): e is LeaderboardEntryDTO => e !== null);
+          .filter((item): item is NonNullable<typeof item> => item !== null);
+      });
+
+      entries = base.map((u, idx) => ({
+        rank: idx + 1,
+        delta: 0,
+        user: u.user,
+        label: u.userId === viewerId ? 'You' : u.user.displayName,
+        streakDays: u.streakDays,
+        isCurrentUser: u.userId === viewerId,
+      }));
     }
 
     res.json({ entries, category, period });

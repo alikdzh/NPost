@@ -69,7 +69,7 @@ export function detectMagicMediaMime(buf: Buffer): AllowedMediaMime | null {
 export function parseAndValidateMediaBuffer(
   buffer: Buffer,
   declaredMimeRaw: string,
-  kind: 'avatar' | 'cover'
+  kind: 'avatar' | 'cover' | 'post'
 ): ParsedMediaResult {
   if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
     return { ok: false, error: 'Uploaded media is empty.' };
@@ -84,7 +84,7 @@ export function parseAndValidateMediaBuffer(
   }
 
   const isVideo = detectedMime === 'video/mp4' || detectedMime === 'video/webm';
-  if (kind === 'avatar' && isVideo) {
+  if (kind !== 'cover' && isVideo) {
     return { ok: false, error: 'Videos are supported for profile covers only.' };
   }
 

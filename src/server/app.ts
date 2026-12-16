@@ -1,7 +1,11 @@
 import 'dotenv/config';
 import express from 'express';
+import { z } from 'zod';
 import { getCollections, getDatabaseRuntimeInfo } from './db/database';
-import { asyncHandler } from './middleware/auth';
+import { recordClientVitals } from './core/perfMetrics';
+import { apiPerformanceMiddleware } from './core/perfMetrics';
+import { responseCompressionMiddleware } from './middleware/compression';
+import { asyncHandler, rateLimit } from './middleware/auth';
 import authRoutes from './routes/auth';
 import socialRoutes from './routes/social';
 import streakRoutes from './routes/streaks';
@@ -10,6 +14,18 @@ import telegramRoutes from './routes/telegram';
 import adminRoutes from './routes/admin';
 
 let cachedApp: express.Express | null = null;
+
+const clientVitalsSchema = z.object({
+  route: z.string().max(120),
+  lcpMs: z.number().min(0).max(120_000).optional(),
+  inpMs: z.number().min(0).max(60_000).optional(),
+  cls: z.number().min(0).max(20).optional(),
+  ttfbMs: z.number().min(0).max(60_000).optional(),
+  domContentLoadedMs: z.number().min(0).max(120_000).optional(),
+  loadEventMs: z.number().min(0).max(120_000).optional(),
+  jsTransferKb: z.number().min(0).max(50_000).optional(),
+  deviceMemoryGb: z.number().min(0).max(256).optional(),
+});
 
 /**
  * Creates the Express API application without binding a port or Vite dev server.
@@ -20,7 +36,21 @@ export function createApiApp(): express.Express {
 
   const app = express();
   app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+  app.use(responseCompressionMiddleware);
+  app.use('/api/v1', apiPerformanceMiddleware);
   app.use(express.json({ limit: '4mb' }));
+
+  // Lightweight client Core Web Vitals ingestion (zero DB overhead, bounded ring buffer)
+  app.post('/api/v1/metrics/vitals', rateLimit(60, 60_000), (req, res) => {
+    const parsed = clientVitalsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(204).end();
+      return;
+    }
+    recordClientVitals(parsed.data);
+    res.status(204).end();
+  });
 
   // Ensure MongoDB (or preview fallback) is connected, indexed, and seeded before handling API routes
   app.use(

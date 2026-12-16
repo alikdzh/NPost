@@ -30,13 +30,70 @@ interface DashboardPayload {
   activitySeries: { day: string; users: number; posts: number; checkins: number }[];
 }
 
+interface LatencySummary {
+  count: number;
+  avgMs: number;
+  p50Ms: number;
+  p95Ms: number;
+  p99Ms: number;
+  maxMs: number;
+}
+
+interface PerfSnapshot {
+  generatedAt: string;
+  api: LatencySummary & {
+    totalRequests: number;
+    totalErrors: number;
+    errorRatePercent: number;
+    topRoutes: Array<
+      LatencySummary & {
+        route: string;
+        requests: number;
+        errors: number;
+      }
+    >;
+  };
+  database: LatencySummary & {
+    totalQueries: number;
+    slowQueries: number;
+  };
+  cache: {
+    backend: 'upstash-redis+l1' | 'memory-lru';
+    entries: number;
+    maxEntries: number;
+    hits: number;
+    misses: number;
+    hitRatePercent: number;
+  };
+  memory: {
+    rssMb: number;
+    heapUsedMb: number;
+    heapTotalMb: number;
+    externalMb: number;
+  };
+  webVitals: {
+    sampleCount: number;
+    lcp: LatencySummary;
+    inp: LatencySummary;
+    ttfb: LatencySummary;
+    loadEvent: LatencySummary;
+    avgCls: number;
+  };
+}
+
 export function AdminDashboardView({ mode = 'dashboard' }: { mode?: 'dashboard' | 'analytics' }) {
-  const { navigate } = useNPostStore();
+  const navigate = useNPostStore((s) => s.navigate);
   const [data, setData] = useState<DashboardPayload | null>(null);
+  const [perf, setPerf] = useState<PerfSnapshot | null>(null);
 
   useEffect(() => {
     apiFetch<DashboardPayload>('/api/v1/admin/dashboard').then(setData);
-  }, []);
+    if (mode === 'analytics') {
+      apiFetch<PerfSnapshot>('/api/v1/admin/performance')
+        .then(setPerf)
+        .catch(() => setPerf(null));
+    }
+  }, [mode]);
 
   if (!data) {
     return (
@@ -81,6 +138,86 @@ export function AdminDashboardView({ mode = 'dashboard' }: { mode?: 'dashboard' 
             </div>
           ))}
         </div>
+
+        {/* Performance & Web Vitals Telemetry (Admin Analytics only) */}
+        {mode === 'analytics' && perf && (
+          <div className="npost-card rounded-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div>
+                <h2 className="font-display text-sm font-semibold text-white">
+                  Runtime Performance & Web Vitals
+                </h2>
+                <p className="text-xs text-[#706B80]">
+                  API latency percentiles, database query speed, cache hit rate, and client vitals
+                </p>
+              </div>
+              <span className="text-xs font-mono-num text-[#B14AFF]">
+                Cache: {perf.cache.backend} ({perf.cache.hitRatePercent}% hit)
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+              <div className="rounded-xl bg-[#12101C] border border-white/[0.06] p-3">
+                <p className="text-[#706B80]">API Latency (p50 / p95 / p99)</p>
+                <p className="font-mono-num text-sm font-semibold text-white mt-1">
+                  {perf.api.p50Ms} / {perf.api.p95Ms} / {perf.api.p99Ms} ms
+                </p>
+                <p className="text-[11px] text-[#A5A0B5] mt-1">
+                  {perf.api.totalRequests} req · {perf.api.errorRatePercent}% err
+                </p>
+              </div>
+              <div className="rounded-xl bg-[#12101C] border border-white/[0.06] p-3">
+                <p className="text-[#706B80]">DB Query Latency (p50 / p95)</p>
+                <p className="font-mono-num text-sm font-semibold text-white mt-1">
+                  {perf.database.p50Ms} / {perf.database.p95Ms} ms
+                </p>
+                <p className="text-[11px] text-[#A5A0B5] mt-1">
+                  {perf.database.totalQueries} ops · {perf.database.slowQueries} slow
+                </p>
+              </div>
+              <div className="rounded-xl bg-[#12101C] border border-white/[0.06] p-3">
+                <p className="text-[#706B80]">Server Memory (RSS / Heap)</p>
+                <p className="font-mono-num text-sm font-semibold text-white mt-1">
+                  {perf.memory.rssMb} MB / {perf.memory.heapUsedMb} MB
+                </p>
+                <p className="text-[11px] text-[#A5A0B5] mt-1">
+                  L1 cached keys: {perf.cache.entries}/{perf.cache.maxEntries}
+                </p>
+              </div>
+              <div className="rounded-xl bg-[#12101C] border border-white/[0.06] p-3">
+                <p className="text-[#706B80]">Web Vitals (LCP / INP / CLS)</p>
+                <p className="font-mono-num text-sm font-semibold text-white mt-1">
+                  {perf.webVitals.lcp.p50Ms}ms / {perf.webVitals.inp.p50Ms}ms /{' '}
+                  {perf.webVitals.avgCls}
+                </p>
+                <p className="text-[11px] text-[#A5A0B5] mt-1">
+                  TTFB {perf.webVitals.ttfb.p50Ms}ms · {perf.webVitals.sampleCount} samples
+                </p>
+              </div>
+            </div>
+
+            {perf.api.topRoutes.length > 0 && (
+              <div className="pt-2 border-t border-white/[0.06]">
+                <p className="text-[11px] uppercase tracking-wider text-[#706B80] mb-2">
+                  Top Observed Endpoints
+                </p>
+                <div className="space-y-1.5 text-xs">
+                  {perf.api.topRoutes.slice(0, 5).map((r) => (
+                    <div
+                      key={r.route}
+                      className="flex items-center justify-between gap-3 text-[#A5A0B5]"
+                    >
+                      <span className="font-mono-num truncate text-white">{r.route}</span>
+                      <span className="font-mono-num shrink-0">
+                        p50 {r.p50Ms}ms · p95 {r.p95Ms}ms ({r.requests}x)
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Interactive Weekly Streak & Post Activity Chart */}
         <div className="npost-card rounded-2xl p-5 space-y-4">

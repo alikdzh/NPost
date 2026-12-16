@@ -100,29 +100,22 @@ async function compressStaticImageToBlob(
   }
 }
 
-/**
- * Automatically compresses static post photos (up to 15 MB) in the browser using
- * WebP/JPEG Canvas encoding so multiple high-res photos fit quickly inside post payloads.
- * Preserves small animated GIFs without stripping frames.
- */
-export async function compressPostImageToDataUrl(file: File): Promise<CompressedPostImageResult> {
-  const check = validatePostImageInput(file);
-  if (!check.ok) {
-    throw new Error(check.error);
-  }
+export interface UploadedPostMediaResult {
+  url: string;
+  mimeType: string;
+  originalBytes: number;
+  compressedBytes: number;
+  width: number;
+  height: number;
+  storage: 'blob' | 'db' | 'inline';
+}
 
-  if (check.mode === 'PASSTHROUGH_GIF') {
-    const dataUrl = await blobToDataUrl(file);
-    return {
-      dataUrl,
-      mimeType: 'image/gif',
-      originalBytes: file.size,
-      compressedBytes: file.size,
-      width: 0,
-      height: 0,
-    };
-  }
-
+async function encodePostImageToBlob(file: File): Promise<{
+  blob: Blob;
+  mimeType: string;
+  width: number;
+  height: number;
+}> {
   const objectUrl = URL.createObjectURL(file);
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -147,7 +140,7 @@ export async function compressPostImageToDataUrl(file: File): Promise<Compressed
     const encodePass = (mime: string, quality: number) =>
       new Promise<Blob | null>((resolve) => canvas.toBlob((b) => resolve(b), mime, quality));
 
-    let bestResult: CompressedPostImageResult | null = null;
+    let best: { blob: Blob; mimeType: string; width: number; height: number } | null = null;
 
     for (const pass of POST_IMAGE_COMPRESSION_PASSES) {
       const { width, height } = computeScaledDimensions(srcW, srcH, pass.maxDimension);
@@ -164,27 +157,114 @@ export async function compressPostImageToDataUrl(file: File): Promise<Compressed
       }
       if (!blob) continue;
 
-      const dataUrl = await blobToDataUrl(blob);
-      bestResult = {
-        dataUrl,
-        mimeType,
-        originalBytes: file.size,
-        compressedBytes: blob.size,
-        width,
-        height,
-      };
-
-      if (dataUrl.length <= MAX_POST_DATA_URL_LENGTH) {
-        return bestResult;
+      best = { blob, mimeType, width, height };
+      // Target <= ~620 KB binary so uploads are fast over mobile Telegram WebViews
+      if (blob.size <= Math.floor(MAX_POST_DATA_URL_LENGTH * 0.73)) {
+        return best;
       }
     }
 
-    if (!bestResult) {
+    if (!best) {
       throw new Error('Failed to compress image.');
     }
-    return bestResult;
+    return best;
   } finally {
     URL.revokeObjectURL(objectUrl);
+  }
+}
+
+/**
+ * Automatically compresses static post photos (up to 15 MB) in the browser using
+ * WebP/JPEG Canvas encoding so multiple high-res photos fit quickly inside post payloads.
+ * Preserves small animated GIFs without stripping frames.
+ */
+export async function compressPostImageToDataUrl(file: File): Promise<CompressedPostImageResult> {
+  const check = validatePostImageInput(file);
+  if (!check.ok) {
+    throw new Error(check.error);
+  }
+
+  if (check.mode === 'PASSTHROUGH_GIF') {
+    const dataUrl = await blobToDataUrl(file);
+    return {
+      dataUrl,
+      mimeType: 'image/gif',
+      originalBytes: file.size,
+      compressedBytes: file.size,
+      width: 0,
+      height: 0,
+    };
+  }
+
+  const encoded = await encodePostImageToBlob(file);
+  const dataUrl = await blobToDataUrl(encoded.blob);
+  return {
+    dataUrl,
+    mimeType: encoded.mimeType,
+    originalBytes: file.size,
+    compressedBytes: encoded.blob.size,
+    width: encoded.width,
+    height: encoded.height,
+  };
+}
+
+/**
+ * Compresses post media in browser (WebP with JPEG fallback, resized <= 1440px)
+ * and uploads binary directly to external object storage / cached /api/v1/media/:id endpoint
+ * so posts store short CDN/media URLs instead of Base64 bloat. Falls back to inline data URL
+ * only if binary upload is rejected/unavailable.
+ */
+export async function uploadPostImage(file: File): Promise<UploadedPostMediaResult> {
+  const check = validatePostImageInput(file);
+  if (!check.ok) {
+    throw new Error(check.error);
+  }
+
+  let uploadBlob: Blob = file;
+  let mimeType = 'image/gif';
+  let width = 0;
+  let height = 0;
+
+  if (check.mode === 'COMPRESS_STATIC') {
+    const encoded = await encodePostImageToBlob(file);
+    uploadBlob = encoded.blob;
+    mimeType = encoded.mimeType;
+    width = encoded.width;
+    height = encoded.height;
+  }
+
+  try {
+    const uploaded = await apiFetch<{
+      url: string;
+      mimeType: string;
+      byteSize: number;
+      storage: 'blob' | 'db';
+    }>('/api/v1/posts/media-upload', {
+      method: 'POST',
+      headers: { 'Content-Type': mimeType },
+      body: uploadBlob,
+    });
+
+    return {
+      url: uploaded.url,
+      mimeType: uploaded.mimeType || mimeType,
+      originalBytes: file.size,
+      compressedBytes: uploadBlob.size,
+      width,
+      height,
+      storage: uploaded.storage,
+    };
+  } catch {
+    const dataUrl = await blobToDataUrl(uploadBlob);
+    return {
+      url: dataUrl,
+      mimeType,
+      originalBytes: file.size,
+      compressedBytes: uploadBlob.size,
+      width,
+      height,
+      storage: 'inline',
+    };
   }
 }
 

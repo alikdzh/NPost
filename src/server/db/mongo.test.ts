@@ -232,6 +232,20 @@ test('SqliteCompatCollection handles CRUD, atomic $inc/$max, duplicate keys, cle
   const storedMedia = await collections.media_assets.findOne({ _id: 'med_test_1' });
   assert.deepEqual(toNodeBuffer(storedMedia?.data), payload);
 
+  // Field projection inclusion & exclusion in SqliteCompatCollection
+  const projectedUser = await collections.users.findOne(
+    { _id: 'u_pub_1' },
+    { projection: { _id: 1, username: 1, role: 1 } }
+  );
+  assert.deepEqual(Object.keys(projectedUser ?? {}).sort(), ['_id', 'role', 'username']);
+
+  const excludedUser = await collections.users.findOne(
+    { _id: 'u_pub_1' },
+    { projection: { bio: 0, coverGradient: 0 } }
+  );
+  assert.equal(excludedUser?.bio, undefined);
+  assert.equal(excludedUser?.username, 'publicuser');
+
   // Purge wipes all user/demo data and restores system catalogs cleanly
   await purgeAllUserAndDemoData(collections);
   assert.equal(await collections.users.countDocuments(), 0);

@@ -34,16 +34,14 @@ const PRIMARY_TABS = [
 ];
 
 export function AppShell({ title, showBack = false, children }: AppShellProps) {
-  const {
-    currentUser,
-    route,
-    navigate,
-    goBack,
-    unreadNotifications,
-    authMode,
-    previewAccounts,
-    switchPreviewAccount,
-  } = useNPostStore();
+  const currentUser = useNPostStore((s) => s.currentUser);
+  const route = useNPostStore((s) => s.route);
+  const navigate = useNPostStore((s) => s.navigate);
+  const goBack = useNPostStore((s) => s.goBack);
+  const unreadNotifications = useNPostStore((s) => s.unreadNotifications);
+  const authMode = useNPostStore((s) => s.authMode);
+  const previewAccounts = useNPostStore((s) => s.previewAccounts);
+  const switchPreviewAccount = useNPostStore((s) => s.switchPreviewAccount);
 
   const isStaff = currentUser && currentUser.role !== 'USER';
 

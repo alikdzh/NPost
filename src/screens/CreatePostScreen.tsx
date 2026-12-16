@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { AtSign, EyeOff, Globe, Hash, ImagePlus, X } from 'lucide-react';
 import type { PostDTO } from '../shared/types';
 import { apiFetch } from '../lib/api';
-import { compressPostImageToDataUrl } from '../lib/imageUpload';
+import { uploadPostImage } from '../lib/imageUpload';
 import {
   canFitPostMediaBudget,
   formatBytesCompact,
@@ -14,7 +14,10 @@ import { RoleBadge, UserAvatar } from '../components/badges/RoleBadge';
 import { NPostSelect } from '../components/ui/NPostSelect';
 
 export function CreatePostScreen() {
-  const { currentUser, openModal, showToast } = useNPostStore();
+  const currentUser = useNPostStore((s) => s.currentUser);
+  const openModal = useNPostStore((s) => s.openModal);
+  const showToast = useNPostStore((s) => s.showToast);
+  const invalidateFeedCache = useNPostStore((s) => s.invalidateFeedCache);
   const [content, setContent] = useState('');
   const [replyPolicy, setReplyPolicy] = useState<'EVERYONE' | 'FOLLOWERS' | 'MENTIONED'>('EVERYONE');
   const [isAnonymous, setIsAnonymous] = useState(false);
@@ -38,12 +41,12 @@ export function CreatePostScreen() {
     try {
       for (const file of files) {
         try {
-          const result = await compressPostImageToDataUrl(file);
-          if (!canFitPostMediaBudget(currentUrls, result.dataUrl)) {
+          const result = await uploadPostImage(file);
+          if (!canFitPostMediaBudget(currentUrls, result.url)) {
             showToast('Total post media size limit reached (max 4 optimized images).', 'error');
             break;
           }
-          currentUrls = [...currentUrls, result.dataUrl];
+          currentUrls = [...currentUrls, result.url];
           setMediaUrls(currentUrls);
           addedCount += 1;
           totalOrig += result.originalBytes;
@@ -88,6 +91,7 @@ export function CreatePostScreen() {
       setContent('');
       setMediaUrls([]);
       setIsAnonymous(false);
+      invalidateFeedCache();
       openModal({ kind: 'POST_LIVE', postId: res.post.id });
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to publish post.', 'error');
